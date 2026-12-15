@@ -5,9 +5,9 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsk_core::Progress;
 use dsk_core::clean::deny::DenyContext;
@@ -35,6 +35,68 @@ fn current_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Minimum spacing between streamed progress frames. Every frame is flushed synchronously
+/// (`FlushFileBuffers` waits for the client to read it), so per-item frames would make a large
+/// cleanup pay one pipe round-trip per deleted file.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Streams throttled progress frames to the client while a request runs.
+///
+/// A failed write means the client has gone away (it was closed, cancelled, or crashed): the sink
+/// then raises `cancel` so the elevated scan or cleanup stops at its next checkpoint instead of
+/// running to completion for nobody.
+struct ProgressSink<'a> {
+    server: Mutex<&'a mut NamedPipeServer>,
+    last_sent: Mutex<Option<Instant>>,
+    cancel: &'a AtomicBool,
+    last_activity: &'a AtomicU64,
+}
+
+impl<'a> ProgressSink<'a> {
+    fn new(
+        server: &'a mut NamedPipeServer,
+        cancel: &'a AtomicBool,
+        last_activity: &'a AtomicU64,
+    ) -> Self {
+        Self {
+            server: Mutex::new(server),
+            last_sent: Mutex::new(None),
+            cancel,
+            last_activity,
+        }
+    }
+
+    /// Sends `resp` unless one was sent within [`PROGRESS_INTERVAL`]; `boundary` frames (the first
+    /// and last of a step) are always sent.
+    fn send(&self, resp: &HelperResponse, boundary: bool) {
+        self.last_activity
+            .store(current_epoch_ms(), Ordering::Relaxed);
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut last = self
+                .last_sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !boundary && last.is_some_and(|t| t.elapsed() < PROGRESS_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let mut server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        if write_frame(&mut **server, resp, MAX_CONTROL_FRAME_BYTES).is_err() {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn into_server(self) -> &'a mut NamedPipeServer {
+        self.server
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperArgs {
     pub pipe_name: String,
@@ -42,7 +104,7 @@ pub struct HelperArgs {
     pub allow_unelevated_test: bool,
     pub expected_client_dir: Option<PathBuf>,
     /// Test-only journal override (refused when elevated) so integration tests never write the
-    /// real `%LOCALAPPDATA%DiskSaverjournal.db`.
+    /// real `%LOCALAPPDATA%\DiskSaver\journal.db`.
     pub test_journal: Option<PathBuf>,
 }
 
@@ -222,6 +284,9 @@ pub fn run_server(args: &HelperArgs) -> Result<()> {
 
             last_activity.store(current_epoch_ms(), Ordering::Relaxed);
 
+            // A cancellation raised by a previous client's disconnect must not leak into this
+            // request.
+            cancel.store(false, Ordering::Relaxed);
             request_in_flight.store(true, Ordering::Release);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handle_request(
@@ -300,17 +365,17 @@ fn handle_request(
             method,
         } => {
             let report = {
-                let server_mutex = std::sync::Mutex::new(server);
+                let sink = ProgressSink::new(server, cancel, last_activity);
                 let scan_progress = |p: Progress| {
-                    last_activity.store(current_epoch_ms(), Ordering::Relaxed);
-                    let resp = HelperResponse::ScanProgress {
-                        phase: p.phase,
-                        done: p.done,
-                        total: p.total,
-                    };
-                    if let Ok(mut s) = server_mutex.lock() {
-                        let _ = write_frame(&mut *s, &resp, MAX_CONTROL_FRAME_BYTES);
-                    }
+                    let boundary = p.done == 0 || (p.total > 0 && p.done >= p.total);
+                    sink.send(
+                        &HelperResponse::ScanProgress {
+                            phase: p.phase,
+                            done: p.done,
+                            total: p.total,
+                        },
+                        boundary,
+                    );
                 };
 
                 let opts = ScanOptions {
@@ -331,9 +396,7 @@ fn handle_request(
                 encode_scan_report(&report, &mut report_bytes)?;
 
                 let resp = HelperResponse::ScanComplete { report_bytes };
-                if let Ok(mut s) = server_mutex.lock() {
-                    write_frame(&mut *s, &resp, MAX_STREAM_FRAME_BYTES)?;
-                }
+                write_frame(sink.into_server(), &resp, MAX_STREAM_FRAME_BYTES)?;
                 report
             };
             session_store.set_last_scan(volume_root.clone(), report);
@@ -411,16 +474,10 @@ fn handle_request(
             let deny_ctx = DenyContext::default();
 
             let impersonator = server.impersonator();
-            let server_mutex = std::sync::Mutex::new(server);
+            let sink = ProgressSink::new(server, cancel, last_activity);
             let clean_progress = |p: CleanProgress| {
-                last_activity.store(current_epoch_ms(), Ordering::Relaxed);
-                if let Ok(mut s) = server_mutex.lock() {
-                    let _ = write_frame(
-                        &mut *s,
-                        &HelperResponse::CleanProgress(p),
-                        MAX_CONTROL_FRAME_BYTES,
-                    );
-                }
+                let boundary = p.done == 0 || p.done >= p.total;
+                sink.send(&HelperResponse::CleanProgress(p), boundary);
             };
 
             let exec_opts = ExecuteOptions {
@@ -439,9 +496,7 @@ fn handle_request(
             )?;
 
             let resp = HelperResponse::CleanComplete(clean_report);
-            if let Ok(mut s) = server_mutex.lock() {
-                write_frame(&mut *s, &resp, MAX_STREAM_FRAME_BYTES)?;
-            }
+            write_frame(sink.into_server(), &resp, MAX_STREAM_FRAME_BYTES)?;
             Ok(false)
         }
 

@@ -554,7 +554,7 @@ fn reapply_compressed_roots(use_helper: bool, dry_run: bool, json: bool, cancel:
         });
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+        print_json(&results);
     } else if results.is_empty() {
         println!("No compressed folders recorded yet.");
     } else {
@@ -575,11 +575,91 @@ fn record_wof_root_result(path: &std::path::Path, algo: WofAlgorithm, undo: bool
     }
 }
 
+/// Throttled, single-line scan progress on stderr; silent in `--json` mode so stdout and stderr
+/// stay machine-readable.
+pub(crate) struct ScanProgressLine {
+    enabled: bool,
+    last_update: Mutex<Instant>,
+}
+
+impl ScanProgressLine {
+    pub(crate) fn new(json: bool) -> Self {
+        Self {
+            enabled: !json,
+            last_update: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub(crate) fn update(&self, p: &Progress) {
+        if !self.enabled {
+            return;
+        }
+        let mut last = self
+            .last_update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.elapsed().as_millis() < 50 {
+            return;
+        }
+        *last = Instant::now();
+        let phase_name = match p.phase {
+            Phase::ReadingMft => "Reading MFT",
+            Phase::Enumerating => "Enumerating",
+            Phase::Linking => "Linking",
+            Phase::Aggregating => "Aggregating",
+        };
+        if p.total > 0 {
+            eprint!("\r[{phase_name}] {} / {}", p.done, p.total);
+        } else {
+            eprint!("\r[{phase_name}] {}", p.done);
+        }
+        let _ = std::io::stderr().flush();
+    }
+
+    /// Erases the progress line before the report is printed.
+    pub(crate) fn clear(&self) {
+        clear_progress_line(!self.enabled);
+    }
+}
+
+/// Erases a `\r`-style progress line on stderr (no-op in `--json` mode).
+pub(crate) fn clear_progress_line(json: bool) {
+    if !json {
+        eprint!("\r{:80}\r", "");
+        let _ = std::io::stderr().flush();
+    }
+}
+
+/// Prints `value` as pretty JSON on stdout. A consumer that closes the pipe early
+/// (`disksaver scan C:\ --json | Select-Object -First 5`) ends the process quietly instead of
+/// panicking; any other write failure exits with code 1.
+pub(crate) fn print_json<T: serde::Serialize + ?Sized>(value: &T) {
+    let mut out = std::io::stdout().lock();
+    let res = serde_json::to_writer_pretty(&mut out, value)
+        .map_err(std::io::Error::from)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
+    if let Err(e) = res {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error writing JSON output: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Installs the Ctrl+C handler: the first press requests a graceful stop (work finishes the
+/// current item and journals what was done); a second press exits immediately with code 130 for
+/// when the operation is stuck in a long system call.
 pub(crate) fn setup_cancel_flag() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_handler = Arc::clone(&cancel);
     let _ = ctrlc::set_handler(move || {
-        cancel_handler.store(true, Ordering::SeqCst);
+        if cancel_handler.swap(true, Ordering::SeqCst) {
+            eprintln!("\nforce exit");
+            std::process::exit(130);
+        }
+        eprintln!("\ncancelling... (press Ctrl+C again to force exit)");
     });
     cancel
 }
@@ -721,35 +801,9 @@ fn main() {
 fn run_scan(args: ScanArgs) {
     let cancel = setup_cancel_flag();
 
-    let last_update = Mutex::new(Instant::now());
-    let progress_fn = |p: Progress| {
-        let mut last = match last_update.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if last.elapsed().as_millis() >= 50 {
-            *last = Instant::now();
-            let phase_name = match p.phase {
-                Phase::ReadingMft => "Reading MFT",
-                Phase::Enumerating => "Enumerating",
-                Phase::Linking => "Linking",
-                Phase::Aggregating => "Aggregating",
-            };
-            if p.total > 0 {
-                eprint!("\r[{}] {} / {}", phase_name, p.done, p.total);
-            } else {
-                eprint!("\r[{}] {}", phase_name, p.done);
-            }
-            let _ = std::io::stderr().flush();
-        }
-    };
-    let dummy_progress = |_| {};
-
-    let progress: &(dyn Fn(Progress) + Sync) = if args.json {
-        &dummy_progress
-    } else {
-        &progress_fn
-    };
+    let progress_line = ScanProgressLine::new(args.json);
+    let progress_fn = |p: Progress| progress_line.update(&p);
+    let progress: &(dyn Fn(Progress) + Sync) = &progress_fn;
 
     let opts = ScanOptions {
         method: args.method.into(),
@@ -772,10 +826,7 @@ fn run_scan(args: ScanArgs) {
         scan_volume(&args.path, &opts, progress, &cancel)
     };
 
-    if !args.json {
-        eprint!("\r{:80}\r", "");
-        let _ = std::io::stderr().flush();
-    }
+    progress_line.clear();
 
     match result {
         Ok(report) => {
@@ -799,24 +850,12 @@ fn run_scan(args: ScanArgs) {
                 args.stats,
             );
             if args.json {
-                match serde_json::to_string_pretty(&json_rep) {
-                    Ok(json_str) => println!("{json_str}"),
-                    Err(e) => {
-                        eprintln!("error serializing JSON: {e}");
-                        std::process::exit(1);
-                    }
-                }
+                print_json(&json_rep);
             } else {
                 print_human_report(&json_rep, report.elapsed);
             }
         }
-        Err(err) => {
-            let (code, msg) = exit_code_for_error(&err);
-            if let Some(msg) = msg {
-                eprintln!("{msg}");
-            }
-            std::process::exit(code);
-        }
+        Err(err) => exit_with_error(&err),
     }
 }
 
@@ -824,46 +863,15 @@ fn run_plan(args: PlanArgs) {
     let cancel = setup_cancel_flag();
     let scanned_path = args.path.unwrap_or_else(default_system_drive_path);
 
-    let last_update = Mutex::new(Instant::now());
-    let progress_fn = |p: Progress| {
-        let mut last = match last_update.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if last.elapsed().as_millis() >= 50 {
-            *last = Instant::now();
-            let phase_name = match p.phase {
-                Phase::ReadingMft => "Reading MFT",
-                Phase::Enumerating => "Enumerating",
-                Phase::Linking => "Linking",
-                Phase::Aggregating => "Aggregating",
-            };
-            if p.total > 0 {
-                eprint!("\r[{}] {} / {}", phase_name, p.done, p.total);
-            } else {
-                eprint!("\r[{}] {}", phase_name, p.done);
-            }
-            let _ = std::io::stderr().flush();
-        }
-    };
-    let dummy_progress = |_| {};
-    let progress: &(dyn Fn(Progress) + Sync) = if args.json {
-        &dummy_progress
-    } else {
-        &progress_fn
-    };
+    let progress_line = ScanProgressLine::new(args.json);
+    let progress_fn = |p: Progress| progress_line.update(&p);
+    let progress: &(dyn Fn(Progress) + Sync) = &progress_fn;
 
     let plan = if args.use_helper && !dsk_core::is_elevated() {
         let mut client =
             match dsk_core::connect_or_launch_helper(std::time::Duration::from_secs(15)) {
                 Ok(c) => c,
-                Err(err) => {
-                    let (code, msg) = exit_code_for_error(&err);
-                    if let Some(msg) = msg {
-                        eprintln!("{msg}");
-                    }
-                    std::process::exit(code);
-                }
+                Err(err) => exit_with_error(&err),
             };
         let (_plan_id, mut helper_plan, _pre) = match dsk_core::helper_build_plan(
             &mut client,
@@ -872,13 +880,7 @@ fn run_plan(args: PlanArgs) {
             args.include_recycle_bin,
         ) {
             Ok(res) => res,
-            Err(err) => {
-                let (code, msg) = exit_code_for_error(&err);
-                if let Some(msg) = msg {
-                    eprintln!("{msg}");
-                }
-                std::process::exit(code);
-            }
+            Err(err) => exit_with_error(&err),
         };
         if !args.rules.is_empty() {
             helper_plan.rules.retain(|r| {
@@ -903,31 +905,16 @@ fn run_plan(args: PlanArgs) {
 
         let result = scan_volume(&scanned_path, &opts, progress, &cancel);
 
-        if !args.json {
-            eprint!("\r{:80}\r", "");
-            let _ = std::io::stderr().flush();
-        }
+        progress_line.clear();
 
         let report = match result {
             Ok(r) => r,
-            Err(err) => {
-                let (code, msg) = exit_code_for_error(&err);
-                if let Some(msg) = msg {
-                    eprintln!("{msg}");
-                }
-                std::process::exit(code);
-            }
+            Err(err) => exit_with_error(&err),
         };
 
         let rules = match builtin_rules() {
             Ok(r) => r,
-            Err(err) => {
-                let (code, msg) = exit_code_for_error(&err);
-                if let Some(msg) = msg {
-                    eprintln!("{msg}");
-                }
-                std::process::exit(code);
-            }
+            Err(err) => exit_with_error(&err),
         };
         let deny_ctx = DenyContext::from_env();
         let plan_opts = PlanOptions {
@@ -982,13 +969,7 @@ fn run_plan(args: PlanArgs) {
     }
 
     if args.json {
-        match serde_json::to_string_pretty(&plan) {
-            Ok(json_str) => println!("{json_str}"),
-            Err(e) => {
-                eprintln!("error serializing plan JSON: {e}");
-                std::process::exit(1);
-            }
-        }
+        print_json(&plan);
     } else {
         clean_report::print_human_plan(&plan);
     }
@@ -1076,6 +1057,7 @@ fn run_clean(args: CleanArgs) {
                         dry_run,
                         args.force,
                         clean_progress,
+                        &cancel,
                     )
                 }
                 Err(e) => Err(e),
@@ -1116,34 +1098,9 @@ fn run_clean(args: CleanArgs) {
         } else {
             let scanned_path = args.path.unwrap_or_else(default_system_drive_path);
 
-            let scan_last_update = Mutex::new(Instant::now());
-            let progress_fn = |p: Progress| {
-                let mut last = match scan_last_update.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if last.elapsed().as_millis() >= 50 {
-                    *last = Instant::now();
-                    let phase_name = match p.phase {
-                        Phase::ReadingMft => "Reading MFT",
-                        Phase::Enumerating => "Enumerating",
-                        Phase::Linking => "Linking",
-                        Phase::Aggregating => "Aggregating",
-                    };
-                    if p.total > 0 {
-                        eprint!("\r[{}] {} / {}", phase_name, p.done, p.total);
-                    } else {
-                        eprint!("\r[{}] {}", phase_name, p.done);
-                    }
-                    let _ = std::io::stderr().flush();
-                }
-            };
-            let dummy_progress = |_| {};
-            let progress: &(dyn Fn(Progress) + Sync) = if args.json {
-                &dummy_progress
-            } else {
-                &progress_fn
-            };
+            let progress_line = ScanProgressLine::new(args.json);
+            let progress_fn = |p: Progress| progress_line.update(&p);
+            let progress: &(dyn Fn(Progress) + Sync) = &progress_fn;
 
             let opts = ScanOptions {
                 method: ScanMethod::Auto,
@@ -1153,31 +1110,16 @@ fn run_clean(args: CleanArgs) {
 
             let result = scan_volume(&scanned_path, &opts, progress, &cancel);
 
-            if !args.json {
-                eprint!("\r{:80}\r", "");
-                let _ = std::io::stderr().flush();
-            }
+            progress_line.clear();
 
             let report = match result {
                 Ok(r) => r,
-                Err(err) => {
-                    let (code, msg) = exit_code_for_error(&err);
-                    if let Some(msg) = msg {
-                        eprintln!("{msg}");
-                    }
-                    std::process::exit(code);
-                }
+                Err(err) => exit_with_error(&err),
             };
 
             let rules = match builtin_rules() {
                 Ok(r) => r,
-                Err(err) => {
-                    let (code, msg) = exit_code_for_error(&err);
-                    if let Some(msg) = msg {
-                        eprintln!("{msg}");
-                    }
-                    std::process::exit(code);
-                }
+                Err(err) => exit_with_error(&err),
             };
             let plan_opts = PlanOptions {
                 rule_filter: args.rules,
@@ -1218,32 +1160,17 @@ fn run_clean(args: CleanArgs) {
         execute_plan(&plan, &exec_opts, &deny_ctx, clean_progress, &cancel)
     };
 
-    if !args.json {
-        eprint!("\r{:80}\r", "");
-        let _ = std::io::stderr().flush();
-    }
+    clear_progress_line(args.json);
 
     match clean_result {
         Ok(clean_report) => {
             if args.json {
-                match serde_json::to_string_pretty(&clean_report) {
-                    Ok(json_str) => println!("{json_str}"),
-                    Err(e) => {
-                        eprintln!("error serializing clean report JSON: {e}");
-                        std::process::exit(1);
-                    }
-                }
+                print_json(&clean_report);
             } else {
                 clean_report::print_human_clean(&clean_report);
             }
         }
-        Err(err) => {
-            let (code, msg) = exit_code_for_error(&err);
-            if let Some(msg) = msg {
-                eprintln!("{msg}");
-            }
-            std::process::exit(code);
-        }
+        Err(err) => exit_with_error(&err),
     }
 }
 
@@ -1298,13 +1225,7 @@ fn run_history(args: HistoryArgs) {
         };
 
         if args.json {
-            match serde_json::to_string_pretty(&entries) {
-                Ok(json_str) => println!("{json_str}"),
-                Err(e) => {
-                    eprintln!("error serializing journal entries JSON: {e}");
-                    std::process::exit(1);
-                }
-            }
+            print_json(&entries);
         } else {
             clean_report::print_human_history_run_details(&run, &entries);
         }
@@ -1327,13 +1248,7 @@ fn run_history(args: HistoryArgs) {
         }
 
         if args.json {
-            match serde_json::to_string_pretty(&runs) {
-                Ok(json_str) => println!("{json_str}"),
-                Err(e) => {
-                    eprintln!("error serializing journal runs JSON: {e}");
-                    std::process::exit(1);
-                }
-            }
+            print_json(&runs);
         } else {
             clean_report::print_human_history_runs(&runs);
         }
@@ -1371,7 +1286,7 @@ fn run_optimize(args: OptimizeArgs) {
                 match dsk_core::optimize::vhdx::compact_vhdx_with(&target_path, &opts, dry_run) {
                     Ok(rep) => {
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                            print_json(&rep);
                         } else {
                             println!(
                                 "[Optimize] VHDX compact finished on {}: freed {} (dry_run: {}, trimmed: {})",
@@ -1403,7 +1318,7 @@ fn run_optimize(args: OptimizeArgs) {
                     Ok(report) => {
                         let candidates = discover_vhdx_candidates(&report.index);
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&candidates).unwrap());
+                            print_json(&candidates);
                         } else if candidates.is_empty() {
                             println!("No virtual disks detected on {}", sys_drive.display());
                         } else {
@@ -1459,7 +1374,7 @@ fn run_optimize(args: OptimizeArgs) {
                     "query" => match query_compact_os_state() {
                         Ok(st) => {
                             if json {
-                                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                                print_json(&st);
                             } else {
                                 println!(
                                     "[CompactOS] State: {}",
@@ -1500,7 +1415,7 @@ fn run_optimize(args: OptimizeArgs) {
                     "always" | "enable" => match set_compact_os_enabled(true) {
                         Ok(rep) => {
                             if json {
-                                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                                print_json(&rep);
                             } else {
                                 println!("[CompactOS] {}", rep.message);
                             }
@@ -1513,7 +1428,7 @@ fn run_optimize(args: OptimizeArgs) {
                     "never" | "disable" => match set_compact_os_enabled(false) {
                         Ok(rep) => {
                             if json {
-                                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                                print_json(&rep);
                             } else {
                                 println!("[CompactOS] {}", rep.message);
                             }
@@ -1569,7 +1484,7 @@ fn run_optimize(args: OptimizeArgs) {
                         match preview {
                             Ok(p) => {
                                 if json {
-                                    println!("{}", serde_json::to_string_pretty(&p).unwrap());
+                                    print_json(&p);
                                 } else {
                                     println!(
                                         "[WOF Preview] Estimated savings: {:.1}% (~{} bytes), Recommended: {}",
@@ -1647,7 +1562,7 @@ fn run_optimize(args: OptimizeArgs) {
                     Ok(rep) => {
                         record_wof_root_result(&target_path, algorithm, undo, rep.freed_bytes);
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                            print_json(&rep);
                         } else if undo {
                             println!(
                                 "[WOF] Decompressed {} files in {} ({} failed); now {}",
@@ -1700,14 +1615,10 @@ fn run_optimize(args: OptimizeArgs) {
                     dsk_core::optimize::sizing::gather_sizing_facts(&status, None, compact_os);
                 let recs = dsk_core::optimize::sizing::advise_sizing(&facts);
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "facts": facts,
-                            "recommendations": recs,
-                        }))
-                        .unwrap()
-                    );
+                    print_json(&serde_json::json!({
+                        "facts": facts,
+                        "recommendations": recs,
+                    }));
                 } else {
                     reclaim_cmd::print_sizing_human(&facts, &recs);
                 }
@@ -1744,7 +1655,7 @@ fn run_optimize(args: OptimizeArgs) {
             {
                 let status = probe_sys_tunables(None);
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                    print_json(&status);
                 } else {
                     println!("[System Storage Tunables]");
                     if let Some(b) = status.hiberfil_bytes {
@@ -1900,7 +1811,7 @@ fn run_optimize(args: OptimizeArgs) {
             match execute_folder_relocation(&source, &target_parent, &deny, &mut j, &cancel) {
                 Ok(rep) => {
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        print_json(&rep);
                     } else {
                         println!(
                             "[Relocate] Successfully relocated {} files ({} bytes) to {}",
@@ -1935,7 +1846,7 @@ fn run_optimize(args: OptimizeArgs) {
             match undo_folder_relocation(&id, &mut j, &cancel) {
                 Ok(rep) => {
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        print_json(&rep);
                     } else {
                         println!(
                             "[Undo Relocate] Successfully restored {} files ({} bytes) back to {}",
@@ -2003,6 +1914,15 @@ pub(crate) fn scan_for_insights(
         Ok(r) => r,
         Err(e) => fail_with_error("Error scanning path", &e),
     }
+}
+
+/// Prints the user-facing message for `err` (if any) and exits with its documented exit code.
+pub(crate) fn exit_with_error(err: &dsk_core::DskError) -> ! {
+    let (code, msg) = exit_code_for_error(err);
+    if let Some(msg) = msg {
+        eprintln!("{msg}");
+    }
+    std::process::exit(code);
 }
 
 pub(crate) fn fail_with_error(prefix: &str, err: &dsk_core::DskError) -> ! {
@@ -2076,7 +1996,7 @@ fn run_dupes(args: DupesArgs) {
 
     if args.json {
         if batch.remediations.is_empty() && batch.failures.is_empty() && !batch.cancelled {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            print_json(&report);
         } else {
             let payload = serde_json::json!({
                 "report": report,
@@ -2084,7 +2004,7 @@ fn run_dupes(args: DupesArgs) {
                 "group_failures": batch.failures,
                 "cancelled": batch.cancelled,
             });
-            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            print_json(&payload);
         }
     } else {
         insights_report::print_dupes_human(
@@ -2121,7 +2041,7 @@ fn run_insights(args: InsightsArgs) {
             };
             let report = run_all_insights(&scan_report.index, &opts);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_all_insights_human(&report);
             }
@@ -2129,7 +2049,7 @@ fn run_insights(args: InsightsArgs) {
         InsightsSectionArg::Projects => {
             let report = scan_project_artifacts(&scan_report.index, args.min_bytes);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_projects_human(&report);
             }
@@ -2137,7 +2057,7 @@ fn run_insights(args: InsightsArgs) {
         InsightsSectionArg::Ai => {
             let report = scan_ai_models(&scan_report.index, args.min_bytes);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_ai_models_human(&report);
             }
@@ -2145,7 +2065,7 @@ fn run_insights(args: InsightsArgs) {
         InsightsSectionArg::Gaming => {
             let report = scan_gaming_libraries(&scan_report.index);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_gaming_human(&report);
             }
@@ -2154,7 +2074,7 @@ fn run_insights(args: InsightsArgs) {
             let gaming = scan_gaming_libraries(&scan_report.index);
             let report = scan_orphaned_app_data(&scan_report.index, Some(&gaming), args.min_bytes);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_orphans_human(&report);
             }
@@ -2162,7 +2082,7 @@ fn run_insights(args: InsightsArgs) {
         InsightsSectionArg::Cold => {
             let report = scan_cold_data_live(&scan_report.index, args.min_bytes, args.cold_days);
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
             } else {
                 insights_report::print_cold_human(&report);
             }
@@ -2203,7 +2123,7 @@ fn run_growth(args: GrowthArgs) {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        print_json(&report);
         return;
     }
 
@@ -2258,7 +2178,7 @@ fn run_install_dir(args: InstallDirArgs) {
     match dsk_core::install_binaries_to_dir(&target, args.source_dir.as_deref(), args.dry_run) {
         Ok(report) => {
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json(&report);
                 return;
             }
             println!(

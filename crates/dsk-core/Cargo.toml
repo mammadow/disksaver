@@ -45,17 +45,17 @@ windows-core = "0.62"
 blake3 = { version = "1.6", features = ["rayon"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rayon = "1.10"
-crossbeam-channel = "0.5"
-rustc-hash = "2.1"
+crossbeam-channel.workspace = true
+rustc-hash.workspace = true
 bitflags = "2.8"
 smallvec = "1.14"
 thiserror = "2.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde.workspace = true
+serde_json.workspace = true
 toml = "1.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
 zstd = "0.13"
 
 [dev-dependencies]
 proptest = "1.6"
-tempfile = "3.17"
+tempfile.workspace = true

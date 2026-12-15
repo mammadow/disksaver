@@ -10,13 +10,16 @@ Thank you for your interest in contributing to DiskSaver!
 
 ## Local Verification
 
-Before opening a pull request, ensure formatting, strict lints, and the full workspace test suite pass:
+Before opening a pull request, ensure formatting, strict lints, the full workspace test suite, and the API docs pass (CI runs the same commands):
 
 ```powershell
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+$env:RUSTDOCFLAGS = '-D warnings'; cargo doc --workspace --no-deps --locked
 ```
+
+Shared dependency versions live in the root `Cargo.toml` under `[workspace.dependencies]`; member crates reference them with `<name>.workspace = true`.
 
 ### Optional: Elevated `$MFT` Equivalence Tests
 

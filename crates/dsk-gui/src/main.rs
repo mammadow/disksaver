@@ -16,7 +16,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 /// Parses an optional initial directory or volume path from command-line arguments.
-/// Skips argv[0] (the executable path) and returns the first positional (non-flag) argument.
+/// Skips `argv[0]` (the executable path) and returns the first positional (non-flag) argument.
 pub fn parse_startup_path<I, S>(args: I) -> Option<PathBuf>
 where
     I: IntoIterator<Item = S>,

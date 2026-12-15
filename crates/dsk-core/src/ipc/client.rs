@@ -162,6 +162,11 @@ pub fn helper_build_plan(
 }
 
 /// Executes specific rules from a session-pinned `plan_id` inside the connected elevated helper.
+///
+/// `cancel` is polled between progress frames. On cancellation this returns
+/// [`DskError::Cancelled`]; dropping `client` afterwards closes the pipe, which the helper treats
+/// as a stop request (its next progress write fails and it cancels the run, journaling what was
+/// already done).
 pub fn helper_execute_plan_rules(
     client: &mut NamedPipeClient,
     plan_id: &str,
@@ -169,7 +174,12 @@ pub fn helper_execute_plan_rules(
     dry_run: bool,
     force_battery: bool,
     progress: &(dyn Fn(CleanProgress) + Sync),
+    cancel: &AtomicBool,
 ) -> Result<CleanReport> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DskError::Cancelled);
+    }
+
     write_frame(
         client,
         &HelperRequest::ExecutePlanRules {
@@ -182,6 +192,10 @@ pub fn helper_execute_plan_rules(
     )?;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DskError::Cancelled);
+        }
+
         match read_frame::<_, HelperResponse>(client, MAX_STREAM_FRAME_BYTES)? {
             HelperResponse::CleanProgress(p) => progress(p),
             HelperResponse::CleanComplete(report) => return Ok(report),
