@@ -149,17 +149,17 @@ Run `disksaver --help` or `disksaver <command> --help` for full option details a
 | `0` | Success |
 | `1` | Scan, I/O, database, or runtime execution error |
 | `2` | CLI usage error, insufficient privileges for `--method mft`, or safety refusal gate (`clean` without `--yes` / `--dry-run`) |
-| `130` | Cancelled via `Ctrl+C` |
+| `130` | Cancelled via `Ctrl+C` (press once to stop gracefully after the current item; press again to force-exit immediately) |
 
 ---
 
 ## Safety Model & Security Architecture
 
-1. **Non-Overridable `DenyContext`:** Hardcoded rules block operations targeting `%SystemRoot%`, `System32`, `SysWOW64`, `WinSxS`, `WindowsApps`, `Package Cache`, drive roots, volume metadata folders, `%LOCALAPPDATA%\DiskSaver`, active user profile roots, and personal libraries (`Desktop`, `Documents`, `Pictures`, `Music`, `Videos`).
+1. **Non-Overridable `DenyContext`:** Hardcoded rules block operations targeting `%SystemRoot%`, `System32`, `SysWOW64`, `WinSxS`, `WindowsApps`, `Package Cache`, drive roots, volume metadata folders, `%LOCALAPPDATA%\DiskSaver`, active user profile roots, and personal libraries (`Desktop`, `Documents`, `Pictures`, `Music`, `Videos`)—including their redirected Known Folder locations (OneDrive, other drives). Device-namespace, alternate-data-stream, trailing-dot and relative path spellings are normalized before matching.
 2. **Handle-Based Anti-TOCTOU Deletion:** Targets are opened with `FILE_FLAG_OPEN_REPARSE_POINT`, verified via `GetFinalPathNameByHandleW` containment and `GetFileInformationByHandleEx(FileIdInfo)` inode pinning, and deleted via `FileDispositionInfoEx`.
-3. **Cloud Placeholder Protection:** Files marked with `IO_REPARSE_TAG_CLOUD`, `IO_REPARSE_TAG_ONEDRIVE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, or `FILE_ATTRIBUTE_OFFLINE` are skipped so remote files are never hydrated unintentionally.
+3. **Cloud Placeholder Protection:** Files marked with `IO_REPARSE_TAG_CLOUD*`, `IO_REPARSE_TAG_ONEDRIVE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, or `FILE_ATTRIBUTE_OFFLINE` are skipped—both so remote files are never hydrated unintentionally and because deleting a synced file (even a fully downloaded one) would delete the cloud copy too.
 4. **Guarded Recycle Bin Integration:** Manual and Insights recycling uses COM `IFileOperation` with `FOFX_RECYCLEONDELETE` plus a vetoing `IFileOperationProgressSink`—if the Shell cannot route an item to the Recycle Bin, the operation aborts rather than permanently deleting it.
-5. **Intent-Only Elevated Helper:** `dsk-helper.exe` validates client binary locations and pipe ACLs, executes only pinned intents (never arbitrary client paths or `PATH`-resolved tools), and logs under caller impersonation.
+5. **Intent-Only Elevated Helper:** `dsk-helper.exe` validates client binary locations and pipe ACLs, executes only pinned intents (never arbitrary client paths or `PATH`-resolved tools), and logs under caller impersonation. Cancelling (or closing) the client stops an elevated scan or cleanup at its next checkpoint.
 6. **Zero Telemetry & 100% Local State:** All snapshots (`.dsi`), cleanup journals (`journal.db`), and growth rollups (`growth.db`) live exclusively under `%LOCALAPPDATA%\DiskSaver` with zero outbound network connections.
 
 ---

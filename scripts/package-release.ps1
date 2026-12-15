@@ -31,9 +31,10 @@ try {
             $env:Path += ";$cargoBin"
         }
         Write-Host "Building release workspace..."
-        cargo build --release --workspace
+        # --locked: release binaries are built from exactly the committed Cargo.lock.
+        cargo build --release --workspace --locked
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --workspace failed with exit code $LASTEXITCODE"
+            throw "cargo build --release --workspace --locked failed with exit code $LASTEXITCODE"
         }
     }
 

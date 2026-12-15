@@ -20,20 +20,22 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileIdInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, SYNCHRONIZE,
     SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows::core::PCWSTR;
 
 use crate::clean::deny::{assert_not_denied, normalize_win_path_str};
-use crate::clean::{DenyContext, FileIdKind, PlannedRoot};
+use crate::clean::{DenyContext, FileIdKind, PlannedItem, PlannedRoot};
 use crate::error::{DskError, Result};
+use crate::ntfs::is_cloud_tag;
 use crate::time::filetime_to_min2000;
 
 /// The disposition outcome of an individual item cleanup attempt.
@@ -63,6 +65,33 @@ pub struct CleanRootReport {
     pub deleted_count: u64,
     pub skipped_count: u64,
     pub failed_count: u64,
+}
+
+impl CleanRootReport {
+    /// Records the outcome for one planned item and updates the matching counter.
+    fn record(
+        &mut self,
+        path: String,
+        item: &PlannedItem,
+        kind: DeleteOutcomeKind,
+        detail: Option<String>,
+    ) {
+        match kind {
+            DeleteOutcomeKind::Deleted => {
+                self.deleted_count += 1;
+                self.deleted_bytes += item.bytes;
+            }
+            DeleteOutcomeKind::Skipped => self.skipped_count += 1,
+            DeleteOutcomeKind::Failed => self.failed_count += 1,
+        }
+        self.outcomes.push(ItemOutcome {
+            path,
+            file_id: item.expected_file_id,
+            bytes: item.bytes,
+            kind,
+            detail,
+        });
+    }
 }
 
 /// RAII guard ensuring a Win32 HANDLE is closed when leaving scope.
@@ -221,6 +250,22 @@ pub(crate) fn get_basic_info(handle: HANDLE) -> Result<FILE_BASIC_INFO> {
         });
     }
     Ok(basic_info)
+}
+
+/// Reads the reparse tag of an open handle (`FileAttributeTagInfo`); `None` if the query fails.
+fn get_reparse_tag(handle: HANDLE) -> Option<u32> {
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: handle is an open handle. tag_info is a valid stack-allocated
+    // FILE_ATTRIBUTE_TAG_INFO struct and the buffer size matches its size exactly.
+    let res = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut tag_info as *mut _ as *mut c_void,
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    res.is_ok().then_some(tag_info.ReparseTag)
 }
 
 /// Verifies that `cand_path` is strictly nested underneath `root_path`.
@@ -410,6 +455,21 @@ pub fn query_file_id(path: &Path, kind: FileIdKind) -> Result<u64> {
     Ok(extract_file_id(kind, &id_info))
 }
 
+/// A report holding a single failed outcome for the rule root itself; no item is touched.
+fn root_failure(rule_root: &PlannedRoot, detail: String) -> CleanRootReport {
+    CleanRootReport {
+        outcomes: vec![ItemOutcome {
+            path: rule_root.root_path.clone(),
+            file_id: rule_root.root_file_id,
+            bytes: 0,
+            kind: DeleteOutcomeKind::Failed,
+            detail: Some(detail),
+        }],
+        failed_count: 1,
+        ..CleanRootReport::default()
+    }
+}
+
 /// Executes safe, handle-based deletion of items planned under a single [`PlannedRoot`].
 ///
 /// Enforces §9.3 guarantees:
@@ -417,7 +477,8 @@ pub fn query_file_id(path: &Path, kind: FileIdKind) -> Result<u64> {
 /// 2. Verifies root handle is not a reparse point and matches `root_file_id`.
 /// 3. Normalizes root path and verifies all target items resolve strictly beneath root.
 /// 4. Verifies target item handles match planned `expected_file_id` (preventing TOCTOU swap).
-/// 5. Skips offline/cloud files and items younger than `min_age_days`.
+/// 5. Skips offline/cloud files (including hydrated cloud placeholders, by reparse tag) and items
+///    younger than `min_age_days`.
 /// 6. Deletes via verified handle fallback without re-opening by path.
 pub fn safe_clean_root(
     rule_root: &PlannedRoot,
@@ -462,19 +523,10 @@ pub fn safe_clean_root(
     // Verify h_root is NOT itself a reparse point.
     let root_basic = get_basic_info(h_root)?;
     if root_basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Ok(CleanRootReport {
-            outcomes: vec![ItemOutcome {
-                path: rule_root.root_path.clone(),
-                file_id: rule_root.root_file_id,
-                bytes: 0,
-                kind: DeleteOutcomeKind::Failed,
-                detail: Some("rule root is a reparse point".to_string()),
-            }],
-            deleted_bytes: 0,
-            deleted_count: 0,
-            skipped_count: 0,
-            failed_count: 1,
-        });
+        return Ok(root_failure(
+            rule_root,
+            "rule root is a reparse point".to_string(),
+        ));
     }
 
     // Check FileIdInfo on h_root against root_file_id when pinned.
@@ -483,38 +535,20 @@ pub fn safe_clean_root(
             Ok(root_id_info) => {
                 let actual_root_id = extract_file_id(rule_root.file_id_kind, &root_id_info);
                 if actual_root_id != rule_root.root_file_id {
-                    return Ok(CleanRootReport {
-                        outcomes: vec![ItemOutcome {
-                            path: rule_root.root_path.clone(),
-                            file_id: rule_root.root_file_id,
-                            bytes: 0,
-                            kind: DeleteOutcomeKind::Failed,
-                            detail: Some(format!(
-                                "root file ID mismatch: expected {}, got {}",
-                                rule_root.root_file_id, actual_root_id
-                            )),
-                        }],
-                        deleted_bytes: 0,
-                        deleted_count: 0,
-                        skipped_count: 0,
-                        failed_count: 1,
-                    });
+                    return Ok(root_failure(
+                        rule_root,
+                        format!(
+                            "root file ID mismatch: expected {}, got {}",
+                            rule_root.root_file_id, actual_root_id
+                        ),
+                    ));
                 }
             }
             Err(e) => {
-                return Ok(CleanRootReport {
-                    outcomes: vec![ItemOutcome {
-                        path: rule_root.root_path.clone(),
-                        file_id: rule_root.root_file_id,
-                        bytes: 0,
-                        kind: DeleteOutcomeKind::Failed,
-                        detail: Some(format!("failed to query root file id: {e}")),
-                    }],
-                    deleted_bytes: 0,
-                    deleted_count: 0,
-                    skipped_count: 0,
-                    failed_count: 1,
-                });
+                return Ok(root_failure(
+                    rule_root,
+                    format!("failed to query root file id: {e}"),
+                ));
             }
         }
     }
@@ -544,18 +578,17 @@ pub fn safe_clean_root(
             }
         }
         if comp_count == 0 || !is_safe {
-            report.failed_count += 1;
-            report.outcomes.push(ItemOutcome {
-                path: format!(r"{}\{}", rule_root.root_path, item.rel_path),
-                file_id: item.expected_file_id,
-                bytes: item.bytes,
-                kind: DeleteOutcomeKind::Failed,
-                detail: Some("unsafe relative path".to_string()),
-            });
+            report.record(
+                format!(r"{}\{}", rule_root.root_path, item.rel_path),
+                item,
+                DeleteOutcomeKind::Failed,
+                Some("unsafe relative path".to_string()),
+            );
             continue;
         }
 
         let full_path = Path::new(&rule_root.root_path).join(rel_clean);
+        let display_path = full_path.to_string_lossy().into_owned();
 
         // Before acting on target: verify not denied.
         assert_not_denied(&full_path, deny_ctx)?;
@@ -568,14 +601,12 @@ pub fn safe_clean_root(
                 .iter()
                 .any(|ex| ex.eq_ignore_ascii_case(&name_lossy))
             {
-                report.outcomes.push(ItemOutcome {
-                    path: full_path.to_string_lossy().into_owned(),
-                    file_id: item.expected_file_id,
-                    bytes: item.bytes,
-                    kind: DeleteOutcomeKind::Skipped,
-                    detail: Some("excluded filename".to_string()),
-                });
-                report.skipped_count += 1;
+                report.record(
+                    display_path,
+                    item,
+                    DeleteOutcomeKind::Skipped,
+                    Some("excluded filename".to_string()),
+                );
                 continue;
             }
         }
@@ -601,35 +632,18 @@ pub fn safe_clean_root(
                 // SAFETY: GetLastError is queried immediately after CreateFileW failure.
                 let err = unsafe { GetLastError() };
                 let (kind, detail) = if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-                    (DeleteOutcomeKind::Skipped, Some("already gone".to_string()))
+                    (DeleteOutcomeKind::Skipped, "already gone".to_string())
                 } else if err == ERROR_SHARING_VIOLATION {
-                    (
-                        DeleteOutcomeKind::Skipped,
-                        Some("sharing violation".to_string()),
-                    )
+                    (DeleteOutcomeKind::Skipped, "sharing violation".to_string())
                 } else if err == ERROR_ACCESS_DENIED {
-                    (
-                        DeleteOutcomeKind::Skipped,
-                        Some("access denied".to_string()),
-                    )
+                    (DeleteOutcomeKind::Skipped, "access denied".to_string())
                 } else {
                     (
                         DeleteOutcomeKind::Failed,
-                        Some(format!("open failed: Win32 {}", err.0)),
+                        format!("open failed: Win32 {}", err.0),
                     )
                 };
-                if kind == DeleteOutcomeKind::Skipped {
-                    report.skipped_count += 1;
-                } else {
-                    report.failed_count += 1;
-                }
-                report.outcomes.push(ItemOutcome {
-                    path: full_path.to_string_lossy().into_owned(),
-                    file_id: item.expected_file_id,
-                    bytes: item.bytes,
-                    kind,
-                    detail,
-                });
+                report.record(display_path, item, kind, Some(detail));
                 continue;
             }
         };
@@ -637,35 +651,21 @@ pub fn safe_clean_root(
 
         // Verify GetFileInformationByHandleEx(FileIdInfo) matches expected_file_id.
         if rule_root.file_id_kind != FileIdKind::Unpinned && item.expected_file_id != 0 {
-            match get_file_id_info(h_item) {
+            let mismatch = match get_file_id_info(h_item) {
                 Ok(id_info) => {
                     let actual_id = extract_file_id(rule_root.file_id_kind, &id_info);
-                    if actual_id != item.expected_file_id {
-                        report.failed_count += 1;
-                        report.outcomes.push(ItemOutcome {
-                            path: full_path.to_string_lossy().into_owned(),
-                            file_id: item.expected_file_id,
-                            bytes: item.bytes,
-                            kind: DeleteOutcomeKind::Failed,
-                            detail: Some(format!(
-                                "file ID mismatch: expected {}, got {}",
-                                item.expected_file_id, actual_id
-                            )),
-                        });
-                        continue;
-                    }
+                    (actual_id != item.expected_file_id).then(|| {
+                        format!(
+                            "file ID mismatch: expected {}, got {}",
+                            item.expected_file_id, actual_id
+                        )
+                    })
                 }
-                Err(e) => {
-                    report.failed_count += 1;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Failed,
-                        detail: Some(format!("failed to query file id: {e}")),
-                    });
-                    continue;
-                }
+                Err(e) => Some(format!("failed to query file id: {e}")),
+            };
+            if let Some(detail) = mismatch {
+                report.record(display_path, item, DeleteOutcomeKind::Failed, Some(detail));
+                continue;
             }
         }
 
@@ -673,39 +673,33 @@ pub fn safe_clean_root(
         let item_final = match final_path_by_handle(h_item) {
             Ok(p) => p,
             Err(e) => {
-                report.failed_count += 1;
-                report.outcomes.push(ItemOutcome {
-                    path: full_path.to_string_lossy().into_owned(),
-                    file_id: item.expected_file_id,
-                    bytes: item.bytes,
-                    kind: DeleteOutcomeKind::Failed,
-                    detail: Some(format!("failed to query final path: {e}")),
-                });
+                report.record(
+                    display_path,
+                    item,
+                    DeleteOutcomeKind::Failed,
+                    Some(format!("failed to query final path: {e}")),
+                );
                 continue;
             }
         };
 
         if let Err(e) = assert_not_denied(&item_final, deny_ctx) {
-            report.failed_count += 1;
-            report.outcomes.push(ItemOutcome {
-                path: full_path.to_string_lossy().into_owned(),
-                file_id: item.expected_file_id,
-                bytes: item.bytes,
-                kind: DeleteOutcomeKind::Failed,
-                detail: Some(format!("canonical item path denied: {e}")),
-            });
+            report.record(
+                display_path,
+                item,
+                DeleteOutcomeKind::Failed,
+                Some(format!("canonical item path denied: {e}")),
+            );
             continue;
         }
 
         if !is_strictly_nested(&item_final, &root_final_path) {
-            report.failed_count += 1;
-            report.outcomes.push(ItemOutcome {
-                path: full_path.to_string_lossy().into_owned(),
-                file_id: item.expected_file_id,
-                bytes: item.bytes,
-                kind: DeleteOutcomeKind::Failed,
-                detail: Some("path escaped rule root".to_string()),
-            });
+            report.record(
+                display_path,
+                item,
+                DeleteOutcomeKind::Failed,
+                Some("path escaped rule root".to_string()),
+            );
             continue;
         }
 
@@ -713,31 +707,32 @@ pub fn safe_clean_root(
         let basic = match get_basic_info(h_item) {
             Ok(b) => b,
             Err(e) => {
-                report.failed_count += 1;
-                report.outcomes.push(ItemOutcome {
-                    path: full_path.to_string_lossy().into_owned(),
-                    file_id: item.expected_file_id,
-                    bytes: item.bytes,
-                    kind: DeleteOutcomeKind::Failed,
-                    detail: Some(format!("failed to query basic info: {e}")),
-                });
+                report.record(
+                    display_path,
+                    item,
+                    DeleteOutcomeKind::Failed,
+                    Some(format!("failed to query basic info: {e}")),
+                );
                 continue;
             }
         };
 
+        // Never touch cloud files: dehydrated placeholders would be recalled, and deleting even
+        // a fully hydrated one is synced to the provider and removes the remote copy. A reparse
+        // point whose tag cannot be read is treated the same way (fail closed).
         let attrs = basic.FileAttributes;
-        if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN.0 != 0
+        let is_cloud = attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN.0 != 0
             || attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 != 0
             || attrs & FILE_ATTRIBUTE_OFFLINE.0 != 0
-        {
-            report.skipped_count += 1;
-            report.outcomes.push(ItemOutcome {
-                path: full_path.to_string_lossy().into_owned(),
-                file_id: item.expected_file_id,
-                bytes: item.bytes,
-                kind: DeleteOutcomeKind::Skipped,
-                detail: Some("cloud or offline file".to_string()),
-            });
+            || (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                && get_reparse_tag(h_item).is_none_or(is_cloud_tag));
+        if is_cloud {
+            report.record(
+                display_path,
+                item,
+                DeleteOutcomeKind::Skipped,
+                Some("cloud or offline file".to_string()),
+            );
             continue;
         }
 
@@ -750,84 +745,41 @@ pub fn safe_clean_root(
             let threshold_mins = min_age.saturating_mul(1440);
             let age_mins = now_min2000.saturating_sub(mtime_mins);
             if age_mins < threshold_mins {
-                report.skipped_count += 1;
-                report.outcomes.push(ItemOutcome {
-                    path: full_path.to_string_lossy().into_owned(),
-                    file_id: item.expected_file_id,
-                    bytes: item.bytes,
-                    kind: DeleteOutcomeKind::Skipped,
-                    detail: Some("modified recently".to_string()),
-                });
+                report.record(
+                    display_path,
+                    item,
+                    DeleteOutcomeKind::Skipped,
+                    Some("modified recently".to_string()),
+                );
                 continue;
             }
         }
 
         // Perform deletion or dry-run record.
         if dry_run {
-            report.deleted_count += 1;
-            report.deleted_bytes += item.bytes;
-            report.outcomes.push(ItemOutcome {
-                path: full_path.to_string_lossy().into_owned(),
-                file_id: item.expected_file_id,
-                bytes: item.bytes,
-                kind: DeleteOutcomeKind::Deleted,
-                detail: None,
-            });
-        } else {
-            match delete_handle(h_item, basic.FileAttributes) {
-                Ok(()) => {
-                    report.deleted_count += 1;
-                    report.deleted_bytes += item.bytes;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Deleted,
-                        detail: None,
-                    });
-                }
-                Err(DeleteError::DirNotEmpty) => {
-                    report.skipped_count += 1;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Skipped,
-                        detail: Some("directory not empty".to_string()),
-                    });
-                }
-                Err(DeleteError::SharingViolation) => {
-                    report.skipped_count += 1;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Skipped,
-                        detail: Some("sharing violation".to_string()),
-                    });
-                }
-                Err(DeleteError::AccessDenied) => {
-                    report.skipped_count += 1;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Skipped,
-                        detail: Some("access denied".to_string()),
-                    });
-                }
-                Err(DeleteError::Other(code)) => {
-                    report.failed_count += 1;
-                    report.outcomes.push(ItemOutcome {
-                        path: full_path.to_string_lossy().into_owned(),
-                        file_id: item.expected_file_id,
-                        bytes: item.bytes,
-                        kind: DeleteOutcomeKind::Failed,
-                        detail: Some(format!("delete failed: Win32 {code}")),
-                    });
-                }
-            }
+            report.record(display_path, item, DeleteOutcomeKind::Deleted, None);
+            continue;
         }
+        let (kind, detail) = match delete_handle(h_item, basic.FileAttributes) {
+            Ok(()) => (DeleteOutcomeKind::Deleted, None),
+            Err(DeleteError::DirNotEmpty) => (
+                DeleteOutcomeKind::Skipped,
+                Some("directory not empty".to_string()),
+            ),
+            Err(DeleteError::SharingViolation) => (
+                DeleteOutcomeKind::Skipped,
+                Some("sharing violation".to_string()),
+            ),
+            Err(DeleteError::AccessDenied) => (
+                DeleteOutcomeKind::Skipped,
+                Some("access denied".to_string()),
+            ),
+            Err(DeleteError::Other(code)) => (
+                DeleteOutcomeKind::Failed,
+                Some(format!("delete failed: Win32 {code}")),
+            ),
+        };
+        report.record(display_path, item, kind, detail);
     }
 
     Ok(report)

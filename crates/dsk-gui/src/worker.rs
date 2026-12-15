@@ -951,6 +951,7 @@ fn run_job(
                             dry_run,
                             force_battery,
                             &progress_cb,
+                            &cancel,
                         )
                     },
                 )

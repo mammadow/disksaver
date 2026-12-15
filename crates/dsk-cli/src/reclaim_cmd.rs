@@ -21,7 +21,7 @@ use dsk_core::{ScanMethod, ScanReport};
 
 use crate::report::fmt_bytes;
 use crate::{
-    MethodArg, TierArg, default_system_drive_path, fail_with_error, scan_for_insights,
+    MethodArg, TierArg, default_system_drive_path, fail_with_error, print_json, scan_for_insights,
     setup_cancel_flag,
 };
 
@@ -274,10 +274,7 @@ pub fn run_reclaim(args: ReclaimArgs) {
 
     if !args.yes && !args.dry_run {
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&assembled.ledger).unwrap()
-            );
+            print_json(&assembled.ledger);
         } else {
             print_ledger(&assembled.ledger, &lanes, args.top);
             println!(
@@ -323,15 +320,11 @@ pub fn run_reclaim(args: ReclaimArgs) {
                 Err(e) => serde_json::json!({ "root": root, "error": e.to_string() }),
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "clean": clean.as_ref().ok(),
-                "clean_error": clean.as_ref().err().map(|e| e.to_string()),
-                "sweeps": sweeps,
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "clean": clean.as_ref().ok(),
+            "clean_error": clean.as_ref().err().map(|e| e.to_string()),
+            "sweeps": sweeps,
+        }));
     } else {
         match &clean {
             Ok(r) => crate::clean_report::print_human_clean(r),
@@ -568,7 +561,7 @@ pub fn run_hunt(args: HuntArgs) {
     };
     let hunt = dsk_core::hunt::run_hunt(&report.index, &ctx, &opts);
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&hunt).unwrap());
+        print_json(&hunt);
     } else {
         print_hunt(&hunt);
     }
@@ -623,7 +616,7 @@ pub fn run_sweep(args: SweepArgs) {
                     })
                 })
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            print_json(&summary);
         } else {
             if candidates.is_empty() {
                 println!("No stale build generations under {}.", target.display());
@@ -666,7 +659,7 @@ pub fn run_sweep(args: SweepArgs) {
                 Err(e) => serde_json::json!({ "root": root, "error": e.to_string() }),
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        print_json(&out);
     } else {
         for (root, r) in &results {
             match r {
