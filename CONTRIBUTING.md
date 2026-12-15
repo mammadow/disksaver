@@ -5,7 +5,7 @@ Thank you for your interest in contributing to DiskSaver!
 ## Prerequisites
 
 - **OS:** Windows 10 or Windows 11 (`x86_64`)
-- **Toolchain:** [Rust](https://rustup.rs/) 1.95 or newer (`stable`, with `rustfmt` and `clippy` components)
+- **Toolchain:** [Rust](https://rustup.rs/) 1.95 or newer (`stable`, with `rustfmt` and `clippy` components). CI also checks the workspace on exactly 1.95, the MSRV (`cargo +1.95 check --workspace --all-targets --locked`), so a dependency bump that needs a newer compiler must raise `rust-version` in `Cargo.toml` as well.
 - **Build Tools:** Visual Studio C++ Build Tools (`x86_64-pc-windows-msvc`)
 
 ## Local Verification
