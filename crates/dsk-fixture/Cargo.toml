@@ -16,5 +16,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-dsk-core = { path = "../dsk-core" }
-tempfile = "3.17"
+dsk-core.workspace = true
+tempfile.workspace = true

@@ -22,7 +22,7 @@ pub enum NtfsError {
 /// Disk Saver core error type.
 #[derive(Debug, Error)]
 pub enum DskError {
-    #[error("Win32 error during {ctx}: {code}")]
+    #[error("Win32 error during {ctx}: {}", win32_message(*code))]
     Win32 { ctx: &'static str, code: u32 },
     #[error(transparent)]
     Ntfs(#[from] NtfsError),
@@ -56,6 +56,12 @@ pub enum DskError {
     Io(#[from] std::io::Error),
 }
 
+/// System message for a Win32 error code, e.g. `Access is denied. (os error 5)`, so users see
+/// what failed instead of a bare number.
+fn win32_message(code: u32) -> String {
+    std::io::Error::from_raw_os_error(code as i32).to_string()
+}
+
 /// Convenience Result alias using [`DskError`].
 pub type Result<T> = std::result::Result<T, DskError>;
 
@@ -83,7 +89,7 @@ mod tests {
             code: 5,
         };
         assert!(win32.to_string().contains("DeviceIoControl"));
-        assert!(win32.to_string().contains("5"));
+        assert!(win32.to_string().contains("(os error 5)"));
 
         let unsupp = DskError::Unsupported("ReFS".into());
         assert!(unsupp.to_string().contains("ReFS"));
