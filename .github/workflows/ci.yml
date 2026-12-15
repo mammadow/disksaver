@@ -48,3 +48,29 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # Guards the declared minimum supported Rust version. Keep every `1.95`
+  # below in sync with `rust-version` in the root Cargo.toml (README badge
+  # and CONTRIBUTING.md state it too). egui/eframe 0.37 set this floor.
+  # The job name is a required status check on `main`: keep it version-free,
+  # or renaming it here must be matched in the branch protection rule.
+  msrv:
+    name: MSRV Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.95 toolchain
+        uses: dtolnay/rust-toolchain@1.95
+
+      - name: Cache Cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+        env:
+          # rust-toolchain.toml pins `stable`; without this override the
+          # cache key would be computed from stable's rustc, not the MSRV.
+          RUSTUP_TOOLCHAIN: "1.95"
+
+      # `+1.95` is required: rust-toolchain.toml would otherwise select stable.
+      - name: Check workspace on MSRV
+        run: cargo +1.95 check --workspace --all-targets --locked
