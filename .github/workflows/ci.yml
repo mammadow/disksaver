@@ -52,8 +52,10 @@ jobs:
   # Guards the declared minimum supported Rust version. Keep every `1.95`
   # below in sync with `rust-version` in the root Cargo.toml (README badge
   # and CONTRIBUTING.md state it too). egui/eframe 0.37 set this floor.
+  # The job name is a required status check on `main`: keep it version-free,
+  # or renaming it here must be matched in the branch protection rule.
   msrv:
-    name: MSRV Check (Rust 1.95)
+    name: MSRV Check
     runs-on: windows-latest
     steps:
       - name: Checkout repository
