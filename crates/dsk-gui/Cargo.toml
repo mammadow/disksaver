@@ -13,7 +13,7 @@ name = "disksaver-gui"
 path = "src/main.rs"
 
 [dependencies]
-dsk-core = { path = "../dsk-core" }
+dsk-core.workspace = true
 eframe = { version = "0.37.0", default-features = false, features = [
     "accesskit",
     "clipboard",
@@ -22,9 +22,8 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "system_fonts",
     "wgpu",
 ] }
-crossbeam-channel = "0.5"
-rustc-hash = "2.1"
-serde_json = "1.0"
+crossbeam-channel.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
-tempfile = "3.17"
+tempfile.workspace = true

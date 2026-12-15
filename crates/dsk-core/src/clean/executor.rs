@@ -16,7 +16,7 @@ use crate::clean::driverstore::{
     select_prunable_drivers, validate_oem_inf_name,
 };
 use crate::clean::journal::{ActionJournal, JournalEntryRecord, JournalRunRecord};
-use crate::clean::plan::{CleanPlan, SkippedRule};
+use crate::clean::plan::{CleanPlan, PlannedRule, SkippedRule};
 use crate::clean::rules::{RuleMethod, RuleTier};
 use crate::error::{DskError, Result};
 use crate::time::filetime_to_min2000;
@@ -162,7 +162,7 @@ struct RuleItemCounters {
 /// Helper executing safe deletion across all planned roots of a rule, updating journal entries,
 /// progress, and counters while honoring cancellation between roots.
 fn execute_clean_roots(
-    rule: &crate::clean::plan::PlannedRule,
+    rule: &PlannedRule,
     disposition: &str,
     state: &mut ExecutionState<'_>,
     counters: &mut RuleItemCounters,
@@ -244,6 +244,143 @@ pub fn plan_requires_restore_point(plan: &CleanPlan) -> bool {
     })
 }
 
+/// Result of a rule that runs as one unit (VolumeCaches handler, tool command, DISM).
+enum UnitResult {
+    /// Ran (or, in a dry run, would run) and freed about `bytes`.
+    Done {
+        status: &'static str,
+        bytes: u64,
+        note: Option<String>,
+    },
+    Skipped(String),
+    Failed(String),
+}
+
+impl UnitResult {
+    /// The outcome of running a tool to completion: success only for exit code 0.
+    fn from_command(
+        res: Result<crate::win::os_handlers::CommandOutcome>,
+        est_bytes: u64,
+    ) -> Result<Self> {
+        match res {
+            Ok(outcome) if outcome.ran && outcome.exit_code == Some(0) => Ok(Self::Done {
+                status: "executed",
+                bytes: est_bytes,
+                note: None,
+            }),
+            Ok(outcome) => Ok(Self::Failed(outcome.detail)),
+            Err(DskError::Cancelled) => Err(DskError::Cancelled),
+            Err(e) => Ok(Self::Failed(e.to_string())),
+        }
+    }
+
+    fn dry_run(est_bytes: u64) -> Self {
+        Self::Done {
+            status: "dry_run",
+            bytes: est_bytes,
+            note: Some("dry-run".to_string()),
+        }
+    }
+}
+
+impl ExecutionState<'_> {
+    /// Appends one journal entry for `rule` (`file_id` 0: not a file-system item).
+    fn journal(
+        &mut self,
+        rule: &PlannedRule,
+        path: String,
+        disposition: &str,
+        status: &str,
+        size_bytes: u64,
+        error_msg: Option<String>,
+    ) {
+        self.journal_entries.push(JournalEntryRecord {
+            id: 0,
+            run_id: self.run_id.to_string(),
+            rule_id: rule.rule_id.clone(),
+            path,
+            file_id: 0,
+            size_bytes,
+            disposition: disposition.to_string(),
+            status: status.to_string(),
+            error_msg,
+        });
+    }
+
+    /// Records a rule summary and folds its counters into the run totals.
+    fn summarize(
+        &mut self,
+        rule: &PlannedRule,
+        counters: &RuleItemCounters,
+        note: Option<String>,
+        rule_summaries: &mut Vec<RuleExecutionSummary>,
+    ) {
+        *self.total_items_ok += counters.ok;
+        *self.total_items_skipped += counters.skipped;
+        *self.total_items_failed += counters.failed;
+        *self.total_deleted_bytes += counters.deleted_bytes;
+        rule_summaries.push(RuleExecutionSummary {
+            rule_id: rule.rule_id.clone(),
+            name: rule.name.clone(),
+            est_bytes: rule.est_bytes,
+            deleted_bytes: counters.deleted_bytes,
+            items_ok: counters.ok,
+            items_skipped: counters.skipped,
+            items_failed: counters.failed,
+            note,
+        });
+    }
+
+    /// Journals and summarizes a rule that ran as a single unit.
+    fn record_unit(
+        &mut self,
+        rule: &PlannedRule,
+        journal_path: String,
+        disposition: &str,
+        result: UnitResult,
+        rule_summaries: &mut Vec<RuleExecutionSummary>,
+    ) {
+        let mut counters = RuleItemCounters::default();
+        let (status, error, note) = match result {
+            UnitResult::Done {
+                status,
+                bytes,
+                note,
+            } => {
+                counters.ok = 1;
+                counters.deleted_bytes = bytes;
+                (status, None, note)
+            }
+            UnitResult::Skipped(msg) => {
+                counters.skipped = 1;
+                ("skipped", Some(msg.clone()), Some(msg))
+            }
+            UnitResult::Failed(msg) => {
+                counters.failed = 1;
+                ("failed", Some(msg.clone()), Some(msg))
+            }
+        };
+        self.journal(
+            rule,
+            journal_path,
+            disposition,
+            status,
+            counters.deleted_bytes,
+            error,
+        );
+        self.summarize(rule, &counters, note, rule_summaries);
+    }
+
+    fn report_progress(&self, phase: CleanPhase, rule: &PlannedRule, done: u64, total: u64) {
+        (self.progress)(CleanProgress {
+            phase,
+            rule_id: rule.rule_id.clone(),
+            done,
+            total,
+        });
+    }
+}
+
 fn run_active_rules(
     active_plan: &CleanPlan,
     plan: &CleanPlan,
@@ -272,22 +409,16 @@ fn run_active_rules(
 
         match &rule.method {
             RuleMethod::DeleteContents | RuleMethod::DeleteOlderThan => {
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::CleaningFiles,
-                    rule_id: rule.rule_id.clone(),
-                    done: 0,
-                    total: rule.item_count,
-                });
+                state.report_progress(CleanPhase::CleaningFiles, rule, 0, rule.item_count);
 
                 let disp = match rule.method {
                     RuleMethod::DeleteContents => "delete_contents",
-                    RuleMethod::DeleteOlderThan => "delete_older_than",
-                    _ => "delete",
+                    _ => "delete_older_than",
                 };
 
                 let mut counters = RuleItemCounters::default();
                 execute_clean_roots(rule, disp, state, &mut counters)?;
-
+                // `execute_clean_roots` already folded the item counters into the run totals.
                 rule_summaries.push(RuleExecutionSummary {
                     rule_id: rule.rule_id.clone(),
                     name: rule.name.clone(),
@@ -301,39 +432,10 @@ fn run_active_rules(
             }
 
             RuleMethod::OsHandler { handler_key } => {
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningHandlers,
-                    rule_id: rule.rule_id.clone(),
-                    done: 0,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningHandlers, rule, 0, 1);
 
-                if state.dry_run {
-                    state.journal_entries.push(JournalEntryRecord {
-                        id: 0,
-                        run_id: state.run_id.to_string(),
-                        rule_id: rule.rule_id.clone(),
-                        path: format!("<VolumeCaches:{handler_key}>"),
-                        file_id: 0,
-                        size_bytes: rule.est_bytes,
-                        disposition: "os_handler".to_string(),
-                        status: "dry_run".to_string(),
-                        error_msg: None,
-                    });
-
-                    rule_summaries.push(RuleExecutionSummary {
-                        rule_id: rule.rule_id.clone(),
-                        name: rule.name.clone(),
-                        est_bytes: rule.est_bytes,
-                        deleted_bytes: rule.est_bytes,
-                        items_ok: 1,
-                        items_skipped: 0,
-                        items_failed: 0,
-                        note: Some("dry-run".to_string()),
-                    });
-
-                    *state.total_items_ok += 1;
-                    *state.total_deleted_bytes += rule.est_bytes;
+                let result = if state.dry_run {
+                    UnitResult::dry_run(rule.est_bytes)
                 } else {
                     match purge_os_handler(
                         handler_key,
@@ -341,69 +443,24 @@ fn run_active_rules(
                         rule.est_bytes,
                         state.cancel,
                     ) {
-                        Ok(purged_bytes) => {
-                            state.journal_entries.push(JournalEntryRecord {
-                                id: 0,
-                                run_id: state.run_id.to_string(),
-                                rule_id: rule.rule_id.clone(),
-                                path: format!("<VolumeCaches:{handler_key}>"),
-                                file_id: 0,
-                                size_bytes: purged_bytes,
-                                disposition: "os_handler".to_string(),
-                                status: "deleted".to_string(),
-                                error_msg: None,
-                            });
-
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: purged_bytes,
-                                items_ok: 1,
-                                items_skipped: 0,
-                                items_failed: 0,
-                                note: None,
-                            });
-
-                            *state.total_items_ok += 1;
-                            *state.total_deleted_bytes += purged_bytes;
-                        }
+                        Ok(purged_bytes) => UnitResult::Done {
+                            status: "deleted",
+                            bytes: purged_bytes,
+                            note: None,
+                        },
                         Err(DskError::Cancelled) => return Err(DskError::Cancelled),
-                        Err(e) => {
-                            state.journal_entries.push(JournalEntryRecord {
-                                id: 0,
-                                run_id: state.run_id.to_string(),
-                                rule_id: rule.rule_id.clone(),
-                                path: format!("<VolumeCaches:{handler_key}>"),
-                                file_id: 0,
-                                size_bytes: 0,
-                                disposition: "os_handler".to_string(),
-                                status: "failed".to_string(),
-                                error_msg: Some(e.to_string()),
-                            });
-
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: 0,
-                                items_skipped: 0,
-                                items_failed: 1,
-                                note: Some(e.to_string()),
-                            });
-
-                            *state.total_items_failed += 1;
-                        }
+                        Err(e) => UnitResult::Failed(e.to_string()),
                     }
-                }
+                };
+                state.record_unit(
+                    rule,
+                    format!("<VolumeCaches:{handler_key}>"),
+                    "os_handler",
+                    result,
+                    rule_summaries,
+                );
 
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningHandlers,
-                    rule_id: rule.rule_id.clone(),
-                    done: 1,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningHandlers, rule, 1, 1);
             }
 
             RuleMethod::Command {
@@ -413,12 +470,7 @@ fn run_active_rules(
                 timeout_secs,
                 program_candidates,
             } => {
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 0,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningCommands, rule, 0, 1);
 
                 // §10.7: never launch PATH-resolved tools from the elevated helper. `CreateProcess`
                 // uses the helper's primary (admin) token even while the thread impersonates the
@@ -430,205 +482,87 @@ fn run_active_rules(
                 } else {
                     crate::win::os_handlers::resolve_rule_program(program, program_candidates)
                 };
-                let bin_found = resolved_program.is_some();
-                let missing_reason = if in_elevated_helper {
-                    format!(
-                        "tool command '{program}' is never run by the elevated helper; run this rule without the helper"
-                    )
-                } else {
-                    format!("program '{program}' not found on PATH")
-                };
+                let journal_path = format!("<command:{program}>");
 
-                if !bin_found {
-                    if *fallback_delete_contents {
-                        // Binary missing but fallback deletion is allowed -> run execute_clean_roots across roots.
-                        (state.progress)(CleanProgress {
-                            phase: CleanPhase::CleaningFiles,
-                            rule_id: rule.rule_id.clone(),
-                            done: 0,
-                            total: rule.item_count,
-                        });
+                match resolved_program {
+                    None => {
+                        let missing_reason = if in_elevated_helper {
+                            format!(
+                                "tool command '{program}' is never run by the elevated helper; run this rule without the helper"
+                            )
+                        } else {
+                            format!("program '{program}' not found on PATH")
+                        };
 
-                        let mut counters = RuleItemCounters::default();
-                        execute_clean_roots(
-                            rule,
-                            "fallback_delete_contents",
-                            state,
-                            &mut counters,
-                        )?;
+                        if *fallback_delete_contents {
+                            // Tool unavailable but raw deletion of its cache is allowed.
+                            state.report_progress(
+                                CleanPhase::CleaningFiles,
+                                rule,
+                                0,
+                                rule.item_count,
+                            );
 
-                        rule_summaries.push(RuleExecutionSummary {
-                            rule_id: rule.rule_id.clone(),
-                            name: rule.name.clone(),
-                            est_bytes: rule.est_bytes,
-                            deleted_bytes: counters.deleted_bytes,
-                            items_ok: counters.ok,
-                            items_skipped: counters.skipped,
-                            items_failed: counters.failed,
-                            note: Some(format!("{missing_reason}; fell back to raw deletion")),
-                        });
-                    } else {
-                        // CAS store or non-fallback: NEVER delete rule.roots!
-                        state.journal_entries.push(JournalEntryRecord {
-                            id: 0,
-                            run_id: state.run_id.to_string(),
-                            rule_id: rule.rule_id.clone(),
-                            path: format!("<command:{program}>"),
-                            file_id: 0,
-                            size_bytes: 0,
-                            disposition: "command".to_string(),
-                            status: "skipped".to_string(),
-                            error_msg: Some(format!("{missing_reason}; raw deletion forbidden")),
-                        });
-
-                        rule_summaries.push(RuleExecutionSummary {
-                            rule_id: rule.rule_id.clone(),
-                            name: rule.name.clone(),
-                            est_bytes: rule.est_bytes,
-                            deleted_bytes: 0,
-                            items_ok: 0,
-                            items_skipped: 1,
-                            items_failed: 0,
-                            note: Some(missing_reason.clone()),
-                        });
-
-                        *state.total_items_skipped += 1;
-                    }
-                } else if state.dry_run {
-                    state.journal_entries.push(JournalEntryRecord {
-                        id: 0,
-                        run_id: state.run_id.to_string(),
-                        rule_id: rule.rule_id.clone(),
-                        path: format!("<command:{program}>"),
-                        file_id: 0,
-                        size_bytes: rule.est_bytes,
-                        disposition: "command".to_string(),
-                        status: "dry_run".to_string(),
-                        error_msg: None,
-                    });
-
-                    rule_summaries.push(RuleExecutionSummary {
-                        rule_id: rule.rule_id.clone(),
-                        name: rule.name.clone(),
-                        est_bytes: rule.est_bytes,
-                        deleted_bytes: rule.est_bytes,
-                        items_ok: 1,
-                        items_skipped: 0,
-                        items_failed: 0,
-                        note: Some("dry-run".to_string()),
-                    });
-
-                    *state.total_items_ok += 1;
-                    *state.total_deleted_bytes += rule.est_bytes;
-                } else {
-                    let program_path = resolved_program
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| program.clone());
-                    match run_clean_command(&program_path, args, *timeout_secs, false, state.cancel)
-                    {
-                        Ok(outcome) => {
-                            if outcome.ran && outcome.exit_code == Some(0) {
-                                state.journal_entries.push(JournalEntryRecord {
-                                    id: 0,
-                                    run_id: state.run_id.to_string(),
-                                    rule_id: rule.rule_id.clone(),
-                                    path: format!("<command:{program}>"),
-                                    file_id: 0,
-                                    size_bytes: rule.est_bytes,
-                                    disposition: "command".to_string(),
-                                    status: "executed".to_string(),
-                                    error_msg: None,
-                                });
-
-                                rule_summaries.push(RuleExecutionSummary {
-                                    rule_id: rule.rule_id.clone(),
-                                    name: rule.name.clone(),
-                                    est_bytes: rule.est_bytes,
-                                    deleted_bytes: rule.est_bytes,
-                                    items_ok: 1,
-                                    items_skipped: 0,
-                                    items_failed: 0,
-                                    note: None,
-                                });
-
-                                *state.total_items_ok += 1;
-                                *state.total_deleted_bytes += rule.est_bytes;
-                            } else {
-                                state.journal_entries.push(JournalEntryRecord {
-                                    id: 0,
-                                    run_id: state.run_id.to_string(),
-                                    rule_id: rule.rule_id.clone(),
-                                    path: format!("<command:{program}>"),
-                                    file_id: 0,
-                                    size_bytes: 0,
-                                    disposition: "command".to_string(),
-                                    status: "failed".to_string(),
-                                    error_msg: Some(outcome.detail.clone()),
-                                });
-
-                                rule_summaries.push(RuleExecutionSummary {
-                                    rule_id: rule.rule_id.clone(),
-                                    name: rule.name.clone(),
-                                    est_bytes: rule.est_bytes,
-                                    deleted_bytes: 0,
-                                    items_ok: 0,
-                                    items_skipped: 0,
-                                    items_failed: 1,
-                                    note: Some(outcome.detail),
-                                });
-
-                                *state.total_items_failed += 1;
-                            }
-                        }
-                        Err(DskError::Cancelled) => return Err(DskError::Cancelled),
-                        Err(e) => {
-                            state.journal_entries.push(JournalEntryRecord {
-                                id: 0,
-                                run_id: state.run_id.to_string(),
-                                rule_id: rule.rule_id.clone(),
-                                path: format!("<command:{program}>"),
-                                file_id: 0,
-                                size_bytes: 0,
-                                disposition: "command".to_string(),
-                                status: "failed".to_string(),
-                                error_msg: Some(e.to_string()),
-                            });
-
+                            let mut counters = RuleItemCounters::default();
+                            execute_clean_roots(
+                                rule,
+                                "fallback_delete_contents",
+                                state,
+                                &mut counters,
+                            )?;
                             rule_summaries.push(RuleExecutionSummary {
                                 rule_id: rule.rule_id.clone(),
                                 name: rule.name.clone(),
                                 est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: 0,
-                                items_skipped: 0,
-                                items_failed: 1,
-                                note: Some(e.to_string()),
+                                deleted_bytes: counters.deleted_bytes,
+                                items_ok: counters.ok,
+                                items_skipped: counters.skipped,
+                                items_failed: counters.failed,
+                                note: Some(format!("{missing_reason}; fell back to raw deletion")),
                             });
-
-                            *state.total_items_failed += 1;
+                        } else {
+                            // CAS stores and other tool-managed caches: NEVER delete rule.roots.
+                            state.record_unit(
+                                rule,
+                                journal_path,
+                                "command",
+                                UnitResult::Skipped(format!(
+                                    "{missing_reason}; raw deletion forbidden"
+                                )),
+                                rule_summaries,
+                            );
                         }
+                    }
+                    Some(_) if state.dry_run => {
+                        state.record_unit(
+                            rule,
+                            journal_path,
+                            "command",
+                            UnitResult::dry_run(rule.est_bytes),
+                            rule_summaries,
+                        );
+                    }
+                    Some(program_path) => {
+                        let res = run_clean_command(
+                            &program_path.to_string_lossy(),
+                            args,
+                            *timeout_secs,
+                            false,
+                            state.cancel,
+                        );
+                        let result = UnitResult::from_command(res, rule.est_bytes)?;
+                        state.record_unit(rule, journal_path, "command", result, rule_summaries);
                     }
                 }
 
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 1,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningCommands, rule, 1, 1);
             }
 
             RuleMethod::DismComponentCleanup {
                 reset_base,
                 timeout_secs,
             } => {
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 0,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningCommands, rule, 0, 1);
 
                 let dism_path = system32_dir()
                     .join("Dism.exe")
@@ -644,314 +578,28 @@ fn run_active_rules(
                     args.push("/ResetBase".to_string());
                 }
 
-                if state.dry_run {
-                    state.journal_entries.push(JournalEntryRecord {
-                        id: 0,
-                        run_id: state.run_id.to_string(),
-                        rule_id: rule.rule_id.clone(),
-                        path: format!("<dism:{}>", args.join(" ")),
-                        file_id: 0,
-                        size_bytes: rule.est_bytes,
-                        disposition: "dism_cleanup".to_string(),
-                        status: "dry_run".to_string(),
-                        error_msg: None,
-                    });
-
-                    rule_summaries.push(RuleExecutionSummary {
-                        rule_id: rule.rule_id.clone(),
-                        name: rule.name.clone(),
-                        est_bytes: rule.est_bytes,
-                        deleted_bytes: rule.est_bytes,
-                        items_ok: 1,
-                        items_skipped: 0,
-                        items_failed: 0,
-                        note: Some("dry-run".to_string()),
-                    });
-
-                    *state.total_items_ok += 1;
-                    *state.total_deleted_bytes += rule.est_bytes;
+                let result = if state.dry_run {
+                    UnitResult::dry_run(rule.est_bytes)
                 } else {
-                    match run_clean_command(&dism_path, &args, *timeout_secs, false, state.cancel) {
-                        Ok(outcome) => {
-                            if outcome.ran && outcome.exit_code == Some(0) {
-                                state.journal_entries.push(JournalEntryRecord {
-                                    id: 0,
-                                    run_id: state.run_id.to_string(),
-                                    rule_id: rule.rule_id.clone(),
-                                    path: format!("<dism:{}>", args.join(" ")),
-                                    file_id: 0,
-                                    size_bytes: rule.est_bytes,
-                                    disposition: "dism_cleanup".to_string(),
-                                    status: "executed".to_string(),
-                                    error_msg: None,
-                                });
+                    let res =
+                        run_clean_command(&dism_path, &args, *timeout_secs, false, state.cancel);
+                    UnitResult::from_command(res, rule.est_bytes)?
+                };
+                state.record_unit(
+                    rule,
+                    format!("<dism:{}>", args.join(" ")),
+                    "dism_cleanup",
+                    result,
+                    rule_summaries,
+                );
 
-                                rule_summaries.push(RuleExecutionSummary {
-                                    rule_id: rule.rule_id.clone(),
-                                    name: rule.name.clone(),
-                                    est_bytes: rule.est_bytes,
-                                    deleted_bytes: rule.est_bytes,
-                                    items_ok: 1,
-                                    items_skipped: 0,
-                                    items_failed: 0,
-                                    note: None,
-                                });
-
-                                *state.total_items_ok += 1;
-                                *state.total_deleted_bytes += rule.est_bytes;
-                            } else {
-                                state.journal_entries.push(JournalEntryRecord {
-                                    id: 0,
-                                    run_id: state.run_id.to_string(),
-                                    rule_id: rule.rule_id.clone(),
-                                    path: format!("<dism:{}>", args.join(" ")),
-                                    file_id: 0,
-                                    size_bytes: 0,
-                                    disposition: "dism_cleanup".to_string(),
-                                    status: "failed".to_string(),
-                                    error_msg: Some(outcome.detail.clone()),
-                                });
-
-                                rule_summaries.push(RuleExecutionSummary {
-                                    rule_id: rule.rule_id.clone(),
-                                    name: rule.name.clone(),
-                                    est_bytes: rule.est_bytes,
-                                    deleted_bytes: 0,
-                                    items_ok: 0,
-                                    items_skipped: 0,
-                                    items_failed: 1,
-                                    note: Some(outcome.detail),
-                                });
-
-                                *state.total_items_failed += 1;
-                            }
-                        }
-                        Err(DskError::Cancelled) => return Err(DskError::Cancelled),
-                        Err(e) => {
-                            state.journal_entries.push(JournalEntryRecord {
-                                id: 0,
-                                run_id: state.run_id.to_string(),
-                                rule_id: rule.rule_id.clone(),
-                                path: format!("<dism:{}>", args.join(" ")),
-                                file_id: 0,
-                                size_bytes: 0,
-                                disposition: "dism_cleanup".to_string(),
-                                status: "failed".to_string(),
-                                error_msg: Some(e.to_string()),
-                            });
-
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: 0,
-                                items_skipped: 0,
-                                items_failed: 1,
-                                note: Some(e.to_string()),
-                            });
-
-                            *state.total_items_failed += 1;
-                        }
-                    }
-                }
-
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 1,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningCommands, rule, 1, 1);
             }
 
             RuleMethod::DriverStorePrune { timeout_secs } => {
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 0,
-                    total: 1,
-                });
-
-                let pnputil_path = system32_dir()
-                    .join("pnputil.exe")
-                    .to_string_lossy()
-                    .into_owned();
-
-                // XML first (element names are culture-neutral on builds that support
-                // `/format xml`), the English text output as a fallback for older pnputil.
-                let enum_out = pnputil_enumerate(&pnputil_path, &["/enum-drivers"]);
-                let dev_out = pnputil_enumerate(&pnputil_path, &["/enum-devices", "/drivers"]);
-
-                match (enum_out, dev_out) {
-                    (Ok(enum_res), Ok(dev_res)) => {
-                        let enum_text = String::from_utf8_lossy(&enum_res.stdout);
-                        let dev_text = String::from_utf8_lossy(&dev_res.stdout);
-
-                        let packages = parse_pnputil_drivers_any(&enum_text);
-                        let bound = parse_pnputil_bound_infs_any(&dev_text);
-                        // Fail closed: if either enumeration failed (pre-2004 pnputil without
-                        // `/enum-devices /drivers`) or produced nothing parseable (localized
-                        // output), "bound" would be empty and in-use drivers would look prunable.
-                        let enumeration_trusted = enum_res.status.success()
-                            && dev_res.status.success()
-                            && !packages.is_empty()
-                            && !bound.is_empty();
-                        let prunable = if enumeration_trusted {
-                            select_prunable_drivers(&packages, &bound)
-                        } else {
-                            Vec::new()
-                        };
-
-                        if !enumeration_trusted {
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: 0,
-                                items_skipped: 1,
-                                items_failed: 0,
-                                note: Some(
-                                    "pnputil driver/device enumeration failed or was unparseable; skipped (bound drivers could not be determined)"
-                                        .to_string(),
-                                ),
-                            });
-                            *state.total_items_skipped += 1;
-                        } else if prunable.is_empty() {
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: 0,
-                                items_skipped: 0,
-                                items_failed: 0,
-                                note: Some("no superseded driver packages found".to_string()),
-                            });
-                        } else {
-                            let mut ok_cnt = 0u64;
-                            let mut failed_cnt = 0u64;
-
-                            for pkg in &prunable {
-                                if state.cancel.load(Ordering::Relaxed) {
-                                    return Err(DskError::Cancelled);
-                                }
-
-                                if !validate_oem_inf_name(&pkg.published_name) {
-                                    continue;
-                                }
-
-                                let inf_name = &pkg.published_name;
-                                if state.dry_run {
-                                    state.journal_entries.push(JournalEntryRecord {
-                                        id: 0,
-                                        run_id: state.run_id.to_string(),
-                                        rule_id: rule.rule_id.clone(),
-                                        path: format!("<driverstore:{inf_name}>"),
-                                        file_id: 0,
-                                        size_bytes: 0,
-                                        disposition: "driver_store_prune".to_string(),
-                                        status: "dry_run".to_string(),
-                                        error_msg: None,
-                                    });
-                                    ok_cnt += 1;
-                                } else {
-                                    let del_args =
-                                        vec!["/delete-driver".to_string(), inf_name.clone()];
-                                    match run_clean_command(
-                                        &pnputil_path,
-                                        &del_args,
-                                        *timeout_secs,
-                                        false,
-                                        state.cancel,
-                                    ) {
-                                        Ok(outcome)
-                                            if outcome.ran && outcome.exit_code == Some(0) =>
-                                        {
-                                            state.journal_entries.push(JournalEntryRecord {
-                                                id: 0,
-                                                run_id: state.run_id.to_string(),
-                                                rule_id: rule.rule_id.clone(),
-                                                path: format!("<driverstore:{inf_name}>"),
-                                                file_id: 0,
-                                                size_bytes: 0,
-                                                disposition: "driver_store_prune".to_string(),
-                                                status: "deleted".to_string(),
-                                                error_msg: None,
-                                            });
-                                            ok_cnt += 1;
-                                        }
-                                        Ok(outcome) => {
-                                            state.journal_entries.push(JournalEntryRecord {
-                                                id: 0,
-                                                run_id: state.run_id.to_string(),
-                                                rule_id: rule.rule_id.clone(),
-                                                path: format!("<driverstore:{inf_name}>"),
-                                                file_id: 0,
-                                                size_bytes: 0,
-                                                disposition: "driver_store_prune".to_string(),
-                                                status: "failed".to_string(),
-                                                error_msg: Some(outcome.detail),
-                                            });
-                                            failed_cnt += 1;
-                                        }
-                                        Err(DskError::Cancelled) => {
-                                            return Err(DskError::Cancelled);
-                                        }
-                                        Err(e) => {
-                                            state.journal_entries.push(JournalEntryRecord {
-                                                id: 0,
-                                                run_id: state.run_id.to_string(),
-                                                rule_id: rule.rule_id.clone(),
-                                                path: format!("<driverstore:{inf_name}>"),
-                                                file_id: 0,
-                                                size_bytes: 0,
-                                                disposition: "driver_store_prune".to_string(),
-                                                status: "failed".to_string(),
-                                                error_msg: Some(e.to_string()),
-                                            });
-                                            failed_cnt += 1;
-                                        }
-                                    }
-                                }
-                            }
-
-                            *state.total_items_ok += ok_cnt;
-                            *state.total_items_failed += failed_cnt;
-
-                            rule_summaries.push(RuleExecutionSummary {
-                                rule_id: rule.rule_id.clone(),
-                                name: rule.name.clone(),
-                                est_bytes: rule.est_bytes,
-                                deleted_bytes: 0,
-                                items_ok: ok_cnt,
-                                items_skipped: 0,
-                                items_failed: failed_cnt,
-                                note: Some(format!("pruned {ok_cnt} superseded package(s)")),
-                            });
-                        }
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
-                        rule_summaries.push(RuleExecutionSummary {
-                            rule_id: rule.rule_id.clone(),
-                            name: rule.name.clone(),
-                            est_bytes: rule.est_bytes,
-                            deleted_bytes: 0,
-                            items_ok: 0,
-                            items_skipped: 0,
-                            items_failed: 1,
-                            note: Some(format!("failed to query driver store: {e}")),
-                        });
-                        *state.total_items_failed += 1;
-                    }
-                }
-
-                (state.progress)(CleanProgress {
-                    phase: CleanPhase::RunningCommands,
-                    rule_id: rule.rule_id.clone(),
-                    done: 1,
-                    total: 1,
-                });
+                state.report_progress(CleanPhase::RunningCommands, rule, 0, 1);
+                prune_driver_store(rule, *timeout_secs, state, rule_summaries)?;
+                state.report_progress(CleanPhase::RunningCommands, rule, 1, 1);
             }
         }
     }
@@ -960,6 +608,118 @@ fn run_active_rules(
         return Err(DskError::Cancelled);
     }
 
+    Ok(())
+}
+
+/// Removes superseded, unbound OEM driver packages with pinned `System32\pnputil.exe`.
+fn prune_driver_store(
+    rule: &PlannedRule,
+    timeout_secs: u64,
+    state: &mut ExecutionState<'_>,
+    rule_summaries: &mut Vec<RuleExecutionSummary>,
+) -> Result<()> {
+    let pnputil_path = system32_dir()
+        .join("pnputil.exe")
+        .to_string_lossy()
+        .into_owned();
+
+    // XML first (element names are culture-neutral on builds that support `/format xml`), the
+    // English text output as a fallback for older pnputil.
+    let (enum_res, dev_res) = match (
+        pnputil_enumerate(&pnputil_path, &["/enum-drivers"]),
+        pnputil_enumerate(&pnputil_path, &["/enum-devices", "/drivers"]),
+    ) {
+        (Ok(enum_res), Ok(dev_res)) => (enum_res, dev_res),
+        (Err(e), _) | (_, Err(e)) => {
+            let counters = RuleItemCounters {
+                failed: 1,
+                ..Default::default()
+            };
+            let note = Some(format!("failed to query driver store: {e}"));
+            state.summarize(rule, &counters, note, rule_summaries);
+            return Ok(());
+        }
+    };
+
+    let packages = parse_pnputil_drivers_any(&String::from_utf8_lossy(&enum_res.stdout));
+    let bound = parse_pnputil_bound_infs_any(&String::from_utf8_lossy(&dev_res.stdout));
+    // Fail closed: if either enumeration failed (pre-2004 pnputil without `/enum-devices
+    // /drivers`) or produced nothing parseable (localized output), "bound" would be empty and
+    // in-use drivers would look prunable.
+    let enumeration_trusted = enum_res.status.success()
+        && dev_res.status.success()
+        && !packages.is_empty()
+        && !bound.is_empty();
+    if !enumeration_trusted {
+        let counters = RuleItemCounters {
+            skipped: 1,
+            ..Default::default()
+        };
+        let note = Some(
+            "pnputil driver/device enumeration failed or was unparseable; skipped (bound drivers could not be determined)"
+                .to_string(),
+        );
+        state.summarize(rule, &counters, note, rule_summaries);
+        return Ok(());
+    }
+
+    let prunable = select_prunable_drivers(&packages, &bound);
+    if prunable.is_empty() {
+        let note = Some("no superseded driver packages found".to_string());
+        state.summarize(rule, &RuleItemCounters::default(), note, rule_summaries);
+        return Ok(());
+    }
+
+    let mut counters = RuleItemCounters::default();
+    for pkg in &prunable {
+        if state.cancel.load(Ordering::Relaxed) {
+            return Err(DskError::Cancelled);
+        }
+
+        let inf_name = &pkg.published_name;
+        let journal_path = format!("<driverstore:{inf_name}>");
+        if !validate_oem_inf_name(inf_name) {
+            counters.skipped += 1;
+            state.journal(
+                rule,
+                journal_path,
+                "driver_store_prune",
+                "skipped",
+                0,
+                Some("not an oem<N>.inf package name".to_string()),
+            );
+            continue;
+        }
+
+        if state.dry_run {
+            counters.ok += 1;
+            state.journal(rule, journal_path, "driver_store_prune", "dry_run", 0, None);
+            continue;
+        }
+
+        let del_args = vec!["/delete-driver".to_string(), inf_name.clone()];
+        let (status, error) =
+            match run_clean_command(&pnputil_path, &del_args, timeout_secs, false, state.cancel) {
+                Ok(outcome) if outcome.ran && outcome.exit_code == Some(0) => ("deleted", None),
+                Ok(outcome) => ("failed", Some(outcome.detail)),
+                Err(DskError::Cancelled) => return Err(DskError::Cancelled),
+                Err(e) => ("failed", Some(e.to_string())),
+            };
+        if error.is_some() {
+            counters.failed += 1;
+        } else {
+            counters.ok += 1;
+        }
+        state.journal(rule, journal_path, "driver_store_prune", status, 0, error);
+    }
+
+    let verb = if state.dry_run {
+        "would prune"
+    } else {
+        "pruned"
+    };
+    let note = Some(format!("{verb} {} superseded package(s)", counters.ok));
+    state.summarize(rule, &counters, note, rule_summaries);
     Ok(())
 }
 

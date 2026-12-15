@@ -19,7 +19,7 @@ use dsk_core::video::{
 
 use crate::reclaim_cmd::parse_size;
 use crate::report::fmt_bytes;
-use crate::{MethodArg, scan_for_insights, setup_cancel_flag};
+use crate::{MethodArg, print_json, scan_for_insights, setup_cancel_flag};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CodecArg {
@@ -392,7 +392,7 @@ fn run_held(args: &VideosArgs) {
         match purge_held_originals(&mut j, false) {
             Ok(r) => {
                 if args.json {
-                    println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                    print_json(&r);
                 } else {
                     println!(
                         "Deleted {} held originals, freeing {}.",
@@ -414,7 +414,7 @@ fn run_held(args: &VideosArgs) {
     match list_held_originals(&j) {
         Ok(items) => {
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&items).unwrap());
+                print_json(&items);
                 return;
             }
             if items.is_empty() {
@@ -499,7 +499,7 @@ pub fn run_videos(args: VideosArgs) {
         match sample_video(e, file, &opts, args.at, args.sample_secs, &cancel) {
             Ok(s) => {
                 if args.json {
-                    println!("{}", serde_json::to_string_pretty(&s).unwrap());
+                    print_json(&s);
                     return;
                 }
                 println!(
@@ -618,7 +618,7 @@ pub fn run_videos(args: VideosArgs) {
 
     if !args.compress {
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&d).unwrap());
+            print_json(&d);
             return;
         }
         print_candidates(&d, args.rows, args.show_skipped);
@@ -733,7 +733,7 @@ pub fn run_videos(args: VideosArgs) {
         &cancel,
     );
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        print_json(&report);
     } else {
         print_batch_summary(&report);
     }

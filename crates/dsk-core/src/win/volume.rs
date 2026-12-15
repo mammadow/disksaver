@@ -451,70 +451,65 @@ pub fn peak_working_set() -> u64 {
     }
 }
 
+/// Resolves a Shell Known Folder for the current user (or the impersonated user when called on an
+/// impersonating thread). Returns `None` when the folder is undefined or has no file-system path.
+fn known_folder_path(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    // SAFETY: `id` points to a valid KNOWNFOLDERID for the duration of the call. On success the
+    // returned PWSTR is a CoTaskMemAlloc'd, NUL-terminated string that is copied before being
+    // released exactly once with CoTaskMemFree.
+    unsafe {
+        let pwstr = windows::Win32::UI::Shell::SHGetKnownFolderPath(
+            id,
+            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
+            None,
+        )
+        .ok()?;
+        let path_opt = pwstr.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        path_opt
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+}
+
 /// Resolves the canonical Windows `System32` directory via Shell KnownFolder (`FOLDERID_System`),
 /// falling back to `C:\Windows\System32` without trusting mutable process environment variables (§10.7).
 pub fn system32_dir() -> std::path::PathBuf {
-    // SAFETY: Querying FOLDERID_System known folder path; returned PWSTR is freed via CoTaskMemFree.
-    unsafe {
-        if let Ok(pwstr) = windows::Win32::UI::Shell::SHGetKnownFolderPath(
-            &windows::Win32::UI::Shell::FOLDERID_System,
-            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
-            None,
-        ) {
-            let path_opt = pwstr.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
-            if let Some(path_str) = path_opt
-                && !path_str.is_empty()
-            {
-                return std::path::PathBuf::from(path_str);
-            }
-        }
-    }
-    std::path::PathBuf::from(r"C:\Windows\System32")
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_System)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32"))
 }
 
 /// Resolves the native `Program Files` directory via Shell KnownFolder (`FOLDERID_ProgramFiles`),
 /// falling back to `C:\Program Files` without trusting mutable environment variables.
 pub fn program_files_dir() -> std::path::PathBuf {
-    // SAFETY: Querying FOLDERID_ProgramFiles known folder path; returned PWSTR is freed via CoTaskMemFree.
-    unsafe {
-        if let Ok(pwstr) = windows::Win32::UI::Shell::SHGetKnownFolderPath(
-            &windows::Win32::UI::Shell::FOLDERID_ProgramFiles,
-            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
-            None,
-        ) {
-            let path_opt = pwstr.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
-            if let Some(path_str) = path_opt
-                && !path_str.is_empty()
-            {
-                return std::path::PathBuf::from(path_str);
-            }
-        }
-    }
-    std::path::PathBuf::from(r"C:\Program Files")
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"))
 }
 
 /// Resolves `Program Files (x86)` via Shell KnownFolder (`FOLDERID_ProgramFilesX86`), falling back
 /// to `C:\Program Files (x86)` without trusting environment variables.
 pub fn program_files_x86_dir() -> std::path::PathBuf {
-    // SAFETY: Querying a known folder path; the returned PWSTR is freed via CoTaskMemFree.
-    unsafe {
-        if let Ok(pwstr) = windows::Win32::UI::Shell::SHGetKnownFolderPath(
-            &windows::Win32::UI::Shell::FOLDERID_ProgramFilesX86,
-            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
-            None,
-        ) {
-            let path_opt = pwstr.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
-            if let Some(path_str) = path_opt
-                && !path_str.is_empty()
-            {
-                return std::path::PathBuf::from(path_str);
-            }
-        }
-    }
-    std::path::PathBuf::from(r"C:\Program Files (x86)")
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_ProgramFilesX86)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files (x86)"))
+}
+
+/// Current locations of the personal libraries cleanup never touches (Desktop, Documents,
+/// Pictures, Music, Videos). Unlike `%USERPROFILE%\Documents` these follow Known Folder
+/// redirection, e.g. to `OneDrive\Documents` or another drive.
+pub fn personal_library_dirs() -> Vec<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+    };
+    [
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+    ]
+    .iter()
+    .filter_map(known_folder_path)
+    .collect()
 }
 
 /// Normalizes a path lexically to resolve its mount root directory (e.g. `"C:\\"` or a mounted

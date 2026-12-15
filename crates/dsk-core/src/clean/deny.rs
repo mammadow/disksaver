@@ -19,6 +19,9 @@ pub struct DenyContext {
     pub program_files: String,
     pub user_profiles: Vec<String>,
     pub local_app_data: Option<String>,
+    /// Current (possibly redirected) locations of the personal libraries — Desktop, Documents,
+    /// Pictures, Music, Videos — protected in addition to the `<profile>\<Library>` defaults.
+    pub personal_libraries: Vec<String>,
 }
 
 impl DenyContext {
@@ -38,40 +41,58 @@ impl DenyContext {
             program_files: program_files.into(),
             user_profiles,
             local_app_data,
+            personal_libraries: Vec::new(),
         }
     }
 
-    /// Discovers system and user profile paths from the current process environment.
+    /// Discovers system and user profile paths from the current process environment, plus the
+    /// current Known Folder locations of the personal libraries.
     pub fn from_env() -> Self {
-        fn canonicalize_if_exists(raw: String) -> String {
-            std::fs::canonicalize(&raw)
+        fn canonicalize_if_exists(raw: &str) -> String {
+            std::fs::canonicalize(raw)
                 .ok()
                 .map(|p| {
                     let s = p.to_string_lossy();
                     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
                 })
-                .unwrap_or(raw)
+                .unwrap_or_else(|| raw.to_string())
+        }
+        /// Both the literal and the canonical spelling: when they differ (junctions, 8.3 short
+        /// names) either one may show up in a candidate path.
+        fn push_both(out: &mut Vec<String>, raw: &str) {
+            let canonical = canonicalize_if_exists(raw);
+            if normalize_win_path_str(Path::new(raw))
+                != normalize_win_path_str(Path::new(&canonical))
+            {
+                out.push(raw.to_string());
+            }
+            out.push(canonical);
         }
 
         let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         let windows_dir = canonicalize_if_exists(
-            std::env::var("SystemRoot")
+            &std::env::var("SystemRoot")
                 .or_else(|_| std::env::var("windir"))
                 .unwrap_or_else(|_| r"C:\Windows".into()),
         );
         let program_data = canonicalize_if_exists(
-            std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+            &std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
         );
         let program_files = canonicalize_if_exists(
-            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+            &std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
         );
         let mut user_profiles = Vec::new();
         if let Ok(prof) = std::env::var("USERPROFILE") {
-            user_profiles.push(canonicalize_if_exists(prof));
+            push_both(&mut user_profiles, &prof);
         }
         let local_app_data = std::env::var("LOCALAPPDATA")
             .ok()
-            .map(canonicalize_if_exists);
+            .map(|lad| canonicalize_if_exists(&lad));
+
+        let mut personal_libraries = Vec::new();
+        for lib in crate::win::volume::personal_library_dirs() {
+            push_both(&mut personal_libraries, &lib.to_string_lossy());
+        }
 
         Self {
             system_drive,
@@ -80,6 +101,7 @@ impl DenyContext {
             program_files,
             user_profiles,
             local_app_data,
+            personal_libraries,
         }
     }
 
@@ -92,6 +114,7 @@ impl DenyContext {
             program_files: r"C:\Program Files".into(),
             user_profiles: vec![r"C:\Users\Alice".into()],
             local_app_data: Some(r"C:\Users\Alice\AppData\Local".into()),
+            personal_libraries: Vec::new(),
         }
     }
 }
@@ -102,11 +125,42 @@ impl Default for DenyContext {
     }
 }
 
+/// Reduces one path component to the name Win32 resolves it to: drops an alternate data stream
+/// suffix (`name:stream`, `name::$INDEX_ALLOCATION`) and trailing dots and spaces, so
+/// `Documents.`, `Documents ` and `Documents::$INDEX_ALLOCATION` all compare equal to `Documents`.
+/// Over-normalizing is the safe direction here: it can only make more paths match a deny root.
+fn canonical_component(seg: &str) -> &str {
+    let base = seg.split(':').next().unwrap_or(seg);
+    base.trim_end_matches(['.', ' '])
+}
+
+/// Resolves lexical `.` / `..` segments and canonicalizes every remaining component.
+fn resolve_segments<'a>(segments: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut stack: Vec<&str> = Vec::new();
+    for raw in segments {
+        match raw {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            _ => {
+                let seg = canonical_component(raw);
+                if !seg.is_empty() {
+                    stack.push(seg);
+                }
+            }
+        }
+    }
+    stack
+}
+
 /// Normalizes a Windows path lexically without performing filesystem I/O.
 ///
-/// Strips verbatim prefixes (`\\?\` and `\\?\UNC\`), converts `/` to `\`, collapses
-/// redundant slashes, resolves lexical `.` and `..` segments, uppercases ASCII characters,
-/// and strips non-root trailing backslashes (retaining drive roots like `C:\`).
+/// Strips verbatim and device-namespace prefixes (`\\?\`, `\??\`, `\\.\` and their `UNC\`
+/// forms), converts `/` to `\`, collapses redundant slashes, resolves lexical `.` and `..`
+/// segments, drops alternate-data-stream suffixes and trailing dots/spaces from components,
+/// uppercases characters, and strips non-root trailing backslashes (retaining drive roots like
+/// `C:\`).
 pub fn normalize_win_path_str(p: &Path) -> String {
     let raw = p.to_string_lossy();
     if raw.is_empty() {
@@ -116,14 +170,17 @@ pub fn normalize_win_path_str(p: &Path) -> String {
     // Convert all forward slashes to backslashes
     let mut s = raw.replace('/', "\\");
 
-    // Handle verbatim prefixes: \\?\UNC\ or \??\UNC\
+    // Handle verbatim / device prefixes: \\?\UNC\, \??\UNC\, \\.\UNC\ and \\?\, \??\, \\.\
     let raw_bytes = s.as_bytes();
+    let is_prefix = |prefix: &[u8], candidates: &[&[u8]]| {
+        candidates.iter().any(|c| prefix.eq_ignore_ascii_case(c))
+    };
     if let Some(prefix) = raw_bytes.get(..8)
-        && (prefix.eq_ignore_ascii_case(br"\\?\UNC\") || prefix.eq_ignore_ascii_case(br"\??\UNC\"))
+        && is_prefix(prefix, &[br"\\?\UNC\", br"\??\UNC\", br"\\.\UNC\"])
     {
         s = format!(r"\\{}", &s[8..]);
     } else if let Some(prefix) = raw_bytes.get(..4)
-        && (prefix.eq_ignore_ascii_case(br"\\?\") || prefix.eq_ignore_ascii_case(br"\??\"))
+        && is_prefix(prefix, &[br"\\?\", br"\??\", br"\\.\"])
     {
         s = s[4..].to_string();
     }
@@ -150,19 +207,8 @@ pub fn normalize_win_path_str(p: &Path) -> String {
         let server = parts[0].to_uppercase();
         let share = parts[1].to_uppercase();
 
-        let mut stack: Vec<&str> = Vec::new();
-        for &seg in &parts[2..] {
-            if seg == "." {
-                continue;
-            } else if seg == ".." {
-                stack.pop();
-            } else {
-                stack.push(seg);
-            }
-        }
-
         let mut out = format!(r"\\{server}\{share}");
-        for seg in stack {
+        for seg in resolve_segments(parts[2..].iter().copied()) {
             out.push('\\');
             out.push_str(&seg.to_uppercase());
         }
@@ -173,23 +219,7 @@ pub fn normalize_win_path_str(p: &Path) -> String {
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
-        let after_colon = &s[2..];
-
-        let parts: Vec<&str> = after_colon
-            .split('\\')
-            .filter(|seg| !seg.is_empty())
-            .collect();
-
-        let mut stack: Vec<&str> = Vec::new();
-        for seg in parts {
-            if seg == "." {
-                continue;
-            } else if seg == ".." {
-                stack.pop();
-            } else {
-                stack.push(seg);
-            }
-        }
+        let stack = resolve_segments(s[2..].split('\\'));
 
         if stack.is_empty() {
             return format!("{drive}:\\");
@@ -205,17 +235,7 @@ pub fn normalize_win_path_str(p: &Path) -> String {
 
     // Generic / relative path
     let is_absolute_root = s.starts_with('\\');
-    let parts: Vec<&str> = s.split('\\').filter(|seg| !seg.is_empty()).collect();
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in parts {
-        if seg == "." {
-            continue;
-        } else if seg == ".." {
-            stack.pop();
-        } else {
-            stack.push(seg);
-        }
-    }
+    let stack = resolve_segments(s.split('\\'));
 
     if stack.is_empty() {
         if is_absolute_root {
@@ -290,66 +310,119 @@ pub fn is_denied_for_owner_replacement(path: &Path, ctx: &DenyContext) -> Option
     }
 }
 
+/// The volume a normalized absolute path lives on, and the path segments below that volume root.
+enum VolumePath<'a> {
+    /// `X:\...`
+    Drive(Vec<&'a str>),
+    /// `\\SERVER\SHARE\...` (fewer than two leading parts means the path names no share at all).
+    Unc { has_share: bool, rest: Vec<&'a str> },
+    /// `Volume{GUID}\...` (a stripped `\\?\Volume{GUID}\` path).
+    VolumeGuid(Vec<&'a str>),
+}
+
+fn path_segments(s: &str) -> Vec<&str> {
+    s.split('\\').filter(|x| !x.is_empty()).collect()
+}
+
+fn split_volume(p_norm: &str) -> Option<VolumePath<'_>> {
+    let bytes = p_norm.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(VolumePath::Drive(path_segments(&p_norm[3..])));
+    }
+    if let Some(rest) = p_norm.strip_prefix(r"\\") {
+        let parts = path_segments(rest);
+        return Some(if parts.len() < 2 {
+            VolumePath::Unc {
+                has_share: false,
+                rest: Vec::new(),
+            }
+        } else {
+            VolumePath::Unc {
+                has_share: true,
+                rest: parts[2..].to_vec(),
+            }
+        });
+    }
+    let parts = path_segments(p_norm);
+    if let Some(first) = parts.first()
+        && first.starts_with("VOLUME{")
+        && first.ends_with('}')
+    {
+        return Some(VolumePath::VolumeGuid(parts[1..].to_vec()));
+    }
+    None
+}
+
+/// Normalizes `path` for deny evaluation. Relative and drive-less rooted paths (`..\Windows`,
+/// `\Windows\System32`) are resolved against the current directory first, so they are judged by
+/// the location they would actually open.
+fn normalize_for_deny(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    let norm = normalize_win_path_str(path);
+    if split_volume(&norm).is_some() || first_segment(&norm) == "GLOBALROOT" {
+        return norm;
+    }
+    match std::path::absolute(path) {
+        Ok(abs) => {
+            let abs_norm = normalize_win_path_str(&abs);
+            if split_volume(&abs_norm).is_some() {
+                abs_norm
+            } else {
+                norm
+            }
+        }
+        Err(_) => norm,
+    }
+}
+
+fn first_segment(p_norm: &str) -> &str {
+    p_norm.split('\\').find(|s| !s.is_empty()).unwrap_or("")
+}
+
 /// Evaluates whether a given path is prohibited by the non-overridable deny list.
 ///
 /// Returns `Some(&'static str)` describing the reason if denied, or `None` if permitted.
 pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
-    let p_norm = normalize_win_path_str(path);
+    let p_norm = normalize_for_deny(path);
 
     // 1. Empty path
     if p_norm.is_empty() {
         return Some("empty path is denied");
     }
 
-    // 2. Drive root: e.g. "C:\" or any "X:\"
-    if matches!(p_norm.as_bytes(), [d, b':', b'\\'] if d.is_ascii_alphabetic()) {
-        return Some("drive root is denied");
+    // 2. NT object-manager paths (`\\?\GLOBALROOT\Device\...`) bypass every drive-letter rule
+    // below; nothing DiskSaver cleans is ever addressed that way.
+    if first_segment(&p_norm) == "GLOBALROOT" {
+        return Some("NT device namespace path is denied");
     }
 
-    // 3. UNC share root: e.g. "\\SERVER\SHARE" or "\\SERVER"
-    if let Some(rest) = p_norm.strip_prefix(r"\\") {
-        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-        if parts.len() <= 2 {
+    // 3. Volume roots and drive-level protected directories on ANY drive, UNC share or volume
+    // GUID path: <root>\System Volume Information, <root>\$Extend, <root>\$Recycle.Bin.
+    let below_volume_root = match split_volume(&p_norm) {
+        Some(VolumePath::Drive(rest)) if rest.is_empty() => return Some("drive root is denied"),
+        Some(VolumePath::Unc { has_share, rest }) if !has_share || rest.is_empty() => {
             return Some("UNC share root is denied");
         }
-    }
-
-    // 4. Drive-level volume protected directories on ANY drive or UNC root:
-    // e.g. <any_drive>:\System Volume Information, <any_drive>:\$Extend, <any_drive>:\$Recycle.Bin
-    let p_bytes = p_norm.as_bytes();
-    if p_bytes.len() >= 3
-        && p_bytes[0].is_ascii_alphabetic()
-        && p_bytes[1] == b':'
-        && p_bytes[2] == b'\\'
-    {
-        let after_drive = &p_norm[3..];
-        let first_seg = after_drive.split('\\').next().unwrap_or("");
-        if first_seg == "SYSTEM VOLUME INFORMATION" {
+        Some(VolumePath::VolumeGuid(rest)) if rest.is_empty() => {
+            return Some("volume root is denied");
+        }
+        Some(VolumePath::Drive(rest))
+        | Some(VolumePath::Unc { rest, .. })
+        | Some(VolumePath::VolumeGuid(rest)) => rest.first().copied(),
+        None => None,
+    };
+    match below_volume_root {
+        Some("SYSTEM VOLUME INFORMATION") => {
             return Some("System Volume Information is protected");
         }
-        if first_seg == "$EXTEND" {
-            return Some("$Extend NTFS metadata is protected");
-        }
-        if first_seg == "$RECYCLE.BIN" {
-            return Some("$Recycle.Bin is protected");
-        }
-    } else if let Some(rest) = p_norm.strip_prefix(r"\\") {
-        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-        if parts.len() >= 3 {
-            let first_seg = parts[2];
-            if first_seg == "SYSTEM VOLUME INFORMATION" {
-                return Some("System Volume Information is protected");
-            }
-            if first_seg == "$EXTEND" {
-                return Some("$Extend NTFS metadata is protected");
-            }
-            if first_seg == "$RECYCLE.BIN" {
-                return Some("$Recycle.Bin is protected");
-            }
-        }
+        Some("$EXTEND") => return Some("$Extend NTFS metadata is protected"),
+        Some("$RECYCLE.BIN") => return Some("$Recycle.Bin is protected"),
+        _ => {}
     }
 
-    // 5. Windows directory:
+    // 4. Windows directory:
     // - Exact match on <win> root: DENIED
     // - Recursive subtree on protected subdirs: DENIED
     let win_norm = normalize_win_path_str(Path::new(&ctx.windows_dir));
@@ -375,7 +448,7 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         }
     }
 
-    // 6. ProgramData:
+    // 5. ProgramData:
     // Recursive: <program_data>\Package Cache
     let pdata_norm = normalize_win_path_str(Path::new(&ctx.program_data));
     if !pdata_norm.is_empty() {
@@ -385,7 +458,7 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         }
     }
 
-    // 7. ProgramFiles:
+    // 6. ProgramFiles:
     // Recursive: <program_files>\WindowsApps
     let pfiles_norm = normalize_win_path_str(Path::new(&ctx.program_files));
     if !pfiles_norm.is_empty() {
@@ -395,7 +468,7 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         }
     }
 
-    // 8. DiskSaver internal storage:
+    // 7. DiskSaver internal storage:
     // Recursive: <local_app_data>\DiskSaver
     if let Some(ref lad) = ctx.local_app_data {
         let lad_norm = normalize_win_path_str(Path::new(lad));
@@ -407,7 +480,7 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         }
     }
 
-    // 9. Users root and dynamic user profiles under <system_drive>\Users:
+    // 8. Users root and dynamic user profiles under <system_drive>\Users:
     let sys_drive = normalize_drive_prefix(&ctx.system_drive);
     let users_dir = format!(r"{sys_drive}\USERS");
     if p_norm == users_dir {
@@ -440,7 +513,7 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         }
     }
 
-    // 10. Configured user profiles in ctx.user_profiles:
+    // 9. Configured user profiles in ctx.user_profiles:
     // Exact profile root: DENIED
     // Personal libraries: Documents, Pictures, Desktop, Videos, Music: DENIED
     // AppData\Local\DiskSaver: DENIED
@@ -461,6 +534,14 @@ pub fn is_denied_path(path: &Path, ctx: &DenyContext) -> Option<&'static str> {
         let ds_path = format!(r"{prof_norm}\APPDATA\LOCAL\DISKSAVER");
         if is_under_root_normalized(&p_norm, &ds_path) {
             return Some("DiskSaver local data is protected");
+        }
+    }
+
+    // 10. Personal libraries at their current (possibly redirected) Known Folder locations.
+    for lib in &ctx.personal_libraries {
+        let lib_norm = normalize_win_path_str(Path::new(lib));
+        if is_under_root_normalized(&p_norm, &lib_norm) {
+            return Some(PERSONAL_LIBRARY_REASON);
         }
     }
 
@@ -706,6 +787,90 @@ mod tests {
         assert_eq!(
             normalize_win_path_str(Path::new(r"C:\a\b\..\c\.\d")),
             r"C:\A\C\D"
+        );
+        assert_eq!(
+            normalize_win_path_str(Path::new(r"\\.\C:\Windows\System32")),
+            r"C:\WINDOWS\SYSTEM32"
+        );
+        assert_eq!(
+            normalize_win_path_str(Path::new(r"\\.\UNC\server\share\x")),
+            r"\\SERVER\SHARE\X"
+        );
+        assert_eq!(
+            normalize_win_path_str(Path::new(r"C:\a. \b...\c::$DATA")),
+            r"C:\A\B\C"
+        );
+        assert_eq!(
+            normalize_win_path_str(Path::new(r"C:\a\:stream\b")),
+            r"C:\A\B"
+        );
+    }
+
+    #[test]
+    fn blocks_device_namespace_stream_and_trailing_dot_spellings() {
+        let ctx = DenyContext::default_for_test();
+
+        let blocked = [
+            r"\\.\C:\Windows\System32\drivers",
+            r"\\.\c:\Users\Alice\Documents\tax.pdf",
+            r"\\.\UNC\server\share",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\System32",
+            r"\\.\GLOBALROOT\Device\HarddiskVolume3\Temp\x",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\$Recycle.Bin\x",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\System Volume Information",
+            r"C:\Users\Alice\Documents::$INDEX_ALLOCATION",
+            r"C:\Users\Alice\Documents:hidden\x",
+            r"C:\Users\Alice\Documents.\tax.pdf",
+            r"C:\Users\Alice\Documents \tax.pdf",
+            r"C:\Windows\System32.\cmd.exe",
+            r"C:\Windows.\System32",
+            r"C:\Windows\System32\..",
+        ];
+        for path in blocked {
+            assert!(
+                is_denied_path(Path::new(path), &ctx).is_some(),
+                "expected path '{path}' to be blocked"
+            );
+        }
+
+        let allowed = [
+            r"\\.\C:\Windows\Temp\x.tmp",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\cache\x",
+            r"C:\Users\Alice\AppData\Local\Temp\x.tmp:Zone.Identifier",
+        ];
+        for path in allowed {
+            assert!(
+                is_denied_path(Path::new(path), &ctx).is_none(),
+                "expected path '{path}' to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_relative_paths_before_judging_them() {
+        let ctx = DenyContext::default_for_test();
+        // Enough `..` to climb from any test working directory to its drive root.
+        let to_root = vec![".."; 64].join(r"\");
+        assert_eq!(
+            is_denied_path(Path::new(&to_root), &ctx),
+            Some("drive root is denied")
+        );
+    }
+
+    #[test]
+    fn blocks_redirected_personal_libraries() {
+        let mut ctx = DenyContext::default_for_test();
+        ctx.personal_libraries
+            .push(r"D:\OneDrive\Documents".to_string());
+
+        let doc = Path::new(r"D:\OneDrive\Documents\tax.pdf");
+        assert_eq!(is_denied_path(doc, &ctx), Some(PERSONAL_LIBRARY_REASON));
+        // Owner-approved video replacement is the one operation allowed inside a library.
+        assert_eq!(is_denied_for_owner_replacement(doc, &ctx), None);
+        assert!(
+            is_denied_path(Path::new(r"D:\OneDrive\DocumentsArchive\x"), &ctx).is_none(),
+            "sibling prefix must not match"
         );
     }
 
