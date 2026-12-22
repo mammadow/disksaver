@@ -12,13 +12,12 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::clean::deny::{DenyContext, is_denied_path, is_under_root};
-use crate::clean::journal::ActionJournal;
 use crate::error::{DskError, Result};
 use crate::index::{Index, NodeFlags, NodeId, ROOT};
 use crate::insights::current_min2000;
 use crate::insights::gaming::GamingLibraryReport;
 use crate::win::prefetch::{InstalledAppRecord, enumerate_installed_apps};
-use crate::win::recycle::{RecycleOutcome, move_to_recycle_bin};
+use crate::win::recycle::{JournaledRecycle, RecycleOutcome, recycle_and_journal};
 use crate::win::wsl::registered_wsl_distros;
 
 /// Parent root container where an orphaned leftover folder was located.
@@ -517,7 +516,7 @@ pub fn recycle_orphan_folder(
     journal_path: Option<&Path>,
     volume_root: &str,
     deny_ctx: &DenyContext,
-) -> Result<RecycleOutcome> {
+) -> Result<JournaledRecycle> {
     if let Some(reason) = is_denied_path(path, deny_ctx) {
         return Err(DskError::DeniedPath(format!(
             "{reason}: {}",
@@ -533,22 +532,18 @@ pub fn recycle_orphan_folder(
     }
 
     if dry_run {
-        return Ok(RecycleOutcome {
-            path: path.to_string_lossy().into_owned(),
-            canonical_path: path.to_string_lossy().into_owned(),
-            bytes_hint: 0,
+        return Ok(JournaledRecycle {
+            outcome: RecycleOutcome {
+                path: path.to_string_lossy().into_owned(),
+                canonical_path: path.to_string_lossy().into_owned(),
+                bytes_hint: 0,
+            },
+            run_id: String::new(),
+            warning: None,
         });
     }
 
-    let outcome = move_to_recycle_bin(path, deny_ctx)?;
-    let mut journal = ActionJournal::open(journal_path.unwrap_or(&ActionJournal::default_path()))?;
-    let _ = journal.record_manual_recycle(
-        volume_root,
-        &outcome.canonical_path,
-        outcome.bytes_hint,
-        outcome.bytes_hint.min(i64::MAX as u64) as i64,
-    )?;
-    Ok(outcome)
+    recycle_and_journal(path, deny_ctx, journal_path, volume_root)
 }
 
 #[cfg(test)]
@@ -772,7 +767,7 @@ mod tests {
         )
         .expect("dry run succeeds");
         assert!(folder.exists());
-        assert_eq!(dry.bytes_hint, 0);
+        assert_eq!(dry.outcome.bytes_hint, 0);
 
         let file = dir.path().join("regular.txt");
         std::fs::write(&file, b"hello").expect("write");

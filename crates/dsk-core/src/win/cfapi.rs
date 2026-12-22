@@ -20,13 +20,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
-use crate::win::util::{HandleGuard, to_wide, win32_err};
+use crate::win::util::{HandleGuard, path_to_wide_null, win32_err};
 
 /// Checks whether a cloud placeholder file is fully in-sync with the remote provider.
 ///
 /// Returns `true` if and only if `InSyncState == CF_IN_SYNC_STATE_IN_SYNC`.
 pub fn is_placeholder_in_sync(path: &Path) -> Result<bool> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     // SAFETY: Querying file attributes for null-terminated path before opening placeholder handle.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -105,7 +105,7 @@ fn query_standard_placeholder_info(handle: HANDLE) -> Option<CF_PLACEHOLDER_STAN
 ///
 /// Returns `Ok(freed_bytes)` or an error if the file is not in sync or cannot be dehydrated.
 pub fn dehydrate_placeholder_file(path: &Path) -> Result<u64> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
 
     // SAFETY: Inspecting file attributes to reject missing targets or directories up front.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };

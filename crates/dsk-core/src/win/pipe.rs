@@ -40,7 +40,7 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::clean::deny::normalize_win_path_str;
 use crate::error::{DskError, Result};
-use crate::win::util::{HandleGuard, to_wide, win32_err};
+use crate::win::util::{HandleGuard, path_to_wide_null, to_wide, win32_err};
 
 /// RAII guard for client impersonation ensuring unconditional `RevertToSelf()`.
 ///
@@ -817,7 +817,7 @@ pub fn sddl_allows_non_admin_rename(sddl: &str) -> bool {
 
 /// Reads the Owner + DACL of `path` (file or directory) as an SDDL string.
 pub fn query_path_owner_dacl_sddl(path: &Path) -> Result<String> {
-    let path_w = to_wide(&path.to_string_lossy());
+    let path_w = path_to_wide_null(path);
     let sec_info = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
     let mut needed = 0u32;
 

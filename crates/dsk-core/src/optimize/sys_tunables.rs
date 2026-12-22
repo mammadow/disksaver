@@ -302,7 +302,7 @@ pub fn resize_or_prune_vss(
 
 /// Enables or disables Windows Reserved Storage via pinned `System32\Dism.exe`.
 pub fn set_reserved_storage(enabled: bool, dry_run: bool) -> Result<String> {
-    let running = running_processes().unwrap_or_default();
+    let running = running_processes()?;
     if let Some(reason) = servicing_busy(&running) {
         return Err(DskError::PreconditionFailed(format!(
             "Cannot modify Reserved Storage while servicing is active: {reason}"

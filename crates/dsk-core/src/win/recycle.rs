@@ -35,8 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 use windows_core::{AsImpl, implement};
 
-use crate::clean::DenyContext;
 use crate::clean::deny::{assert_not_denied, is_denied_for_owner_replacement};
+use crate::clean::{ActionJournal, DenyContext};
 use crate::error::{DskError, Result};
 use crate::win::cleaner::final_path_by_handle;
 use crate::win::util::{ComApartmentGuard, HandleGuard, path_to_wide_null};
@@ -47,6 +47,58 @@ pub struct RecycleOutcome {
     pub path: String,
     pub canonical_path: String,
     pub bytes_hint: u64,
+}
+
+/// A recycled item together with its audit record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournaledRecycle {
+    pub outcome: RecycleOutcome,
+    /// Journal run id; empty when the record could not be written.
+    pub run_id: String,
+    /// The item is in the Recycle Bin, but the journal could not be updated.
+    pub warning: Option<String>,
+}
+
+/// [`move_to_recycle_bin`] plus a journal record. Once the item has moved the call succeeds: a
+/// journal problem becomes [`JournaledRecycle::warning`], never an error that would read as "the
+/// item is still there".
+pub fn recycle_and_journal(
+    path: &Path,
+    deny_ctx: &DenyContext,
+    journal_path: Option<&Path>,
+    volume_root: &str,
+) -> Result<JournaledRecycle> {
+    let outcome = move_to_recycle_bin(path, deny_ctx)?;
+    let default_path;
+    let journal_path = match journal_path {
+        Some(p) => p,
+        None => {
+            default_path = ActionJournal::default_path();
+            &default_path
+        }
+    };
+    let recorded = ActionJournal::open(journal_path).and_then(|mut j| {
+        j.record_manual_recycle(
+            volume_root,
+            &outcome.canonical_path,
+            outcome.bytes_hint,
+            i64::try_from(outcome.bytes_hint).unwrap_or(i64::MAX),
+        )
+    });
+    let (run_id, warning) = match recorded {
+        Ok(id) => (id, None),
+        Err(e) => (
+            String::new(),
+            Some(format!(
+                "Moved to the Recycle Bin, but the journal could not be updated: {e}"
+            )),
+        ),
+    };
+    Ok(JournaledRecycle {
+        outcome,
+        run_id,
+        warning,
+    })
 }
 
 /// Returns `true` when the Shell is about to send the item to the Recycle Bin. Without

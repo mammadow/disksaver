@@ -1267,17 +1267,9 @@ fn run_optimize(args: OptimizeArgs) {
             json,
         } => {
             if let Some(target_path) = path {
-                // Trim inside the registered distro that owns this disk (P9.4); Docker manages
-                // its own disks and is never trimmed from here.
-                let norm = dsk_core::clean::deny::normalize_win_path_str;
+                // Trim inside the registered distro that owns this disk (P9.4).
                 let trim_distro = (!no_trim)
-                    .then(|| {
-                        dsk_core::win::wsl::registered_wsl_distros()
-                            .into_iter()
-                            .find(|d| norm(&d.vhdx_path) == norm(&target_path))
-                            .map(|d| d.name)
-                            .filter(|n| !n.eq_ignore_ascii_case("docker-desktop"))
-                    })
+                    .then(|| dsk_core::optimize::vhdx::trimmable_distro(&target_path))
                     .flatten();
                 let opts = dsk_core::optimize::vhdx::VhdxCompactOptions {
                     sparse_distro: sparse.clone(),
@@ -1824,6 +1816,9 @@ fn run_optimize(args: OptimizeArgs) {
                             "  Directory junction created at: {}",
                             rep.source_path.display()
                         );
+                        if let Some(w) = &rep.warning {
+                            println!("  Warning: {w}");
+                        }
                     }
                 }
                 Err(e) => {
@@ -1854,6 +1849,9 @@ fn run_optimize(args: OptimizeArgs) {
                             rep.bytes_moved,
                             rep.source_path.display()
                         );
+                        if let Some(w) = &rep.warning {
+                            println!("  Warning: {w}");
+                        }
                     }
                 }
                 Err(e) => {

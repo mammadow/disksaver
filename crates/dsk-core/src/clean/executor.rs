@@ -969,7 +969,8 @@ pub fn probe_locked_roots(plan: &CleanPlan) -> FxHashMap<String, Vec<String>> {
 
         for root in &rule.roots {
             let root_path = Path::new(&root.root_path);
-            if root_path.exists() {
+            // Directory roots are represented by the sampled items below.
+            if root_path.is_file() {
                 for proc_name in find_locking_processes(root_path) {
                     procs.insert(proc_name);
                 }

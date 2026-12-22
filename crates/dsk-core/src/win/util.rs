@@ -16,6 +16,8 @@ use crate::error::{DskError, Result};
 const BACKSLASH: u16 = b'\\' as u16;
 /// `\\?\`
 const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+/// `\\.\`
+const DEVICE: [u16; 4] = [BACKSLASH, BACKSLASH, b'.' as u16, BACKSLASH];
 /// `\\?\UNC\`
 const VERBATIM_UNC: [u16; 8] = [
     BACKSLASH,
@@ -45,7 +47,7 @@ pub(crate) fn path_to_wide_null(p: &Path) -> Vec<u16> {
         }
     }
 
-    let mut out = if wide.starts_with(&VERBATIM) {
+    let mut out = if wide.starts_with(&VERBATIM) || wide.starts_with(&DEVICE) {
         wide
     } else if wide.starts_with(&[BACKSLASH, BACKSLASH]) {
         let mut v = VERBATIM_UNC.to_vec();
@@ -168,6 +170,7 @@ mod tests {
             wide_str(r"\\?\UNC\server\share\x"),
             r"\\?\UNC\server\share\x"
         );
+        assert_eq!(wide_str(r"\\.\PhysicalDrive0"), r"\\.\PhysicalDrive0");
         assert_eq!(wide_str(r"C:\əlnur\qovluq"), r"\\?\C:\əlnur\qovluq");
     }
 

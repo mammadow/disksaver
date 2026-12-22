@@ -1212,22 +1212,29 @@ impl AppState {
                 path,
                 freed_bytes: _,
                 dry_run,
+                warning,
             } => {
                 self.is_recycling = false;
                 if !dry_run {
                     self.prune_recycled_insight(&path);
                 }
-                self.status_banner = Some(StatusBanner {
-                    kind: BannerKind::Success,
-                    message: format!(
-                        "{}: {}",
-                        if dry_run {
-                            "Dry-run checked Recycle Bin target"
-                        } else {
-                            "Moved to Recycle Bin"
-                        },
-                        path.display()
-                    ),
+                self.status_banner = Some(match warning {
+                    Some(message) => StatusBanner {
+                        kind: BannerKind::Warning,
+                        message: format!("{}: {message}", path.display()),
+                    },
+                    None => StatusBanner {
+                        kind: BannerKind::Success,
+                        message: format!(
+                            "{}: {}",
+                            if dry_run {
+                                "Dry-run checked Recycle Bin target"
+                            } else {
+                                "Moved to Recycle Bin"
+                            },
+                            path.display()
+                        ),
+                    },
                 });
                 self.confirm_modal = None;
             }
@@ -2429,6 +2436,7 @@ mod tests {
             path: PathBuf::from(r"C:\dev\a\target"),
             freed_bytes: 1,
             dry_run: false,
+            warning: None,
         });
         assert!(!state.is_recycling);
         let arts = &state.insights_report.as_ref().unwrap().projects.artifacts;

@@ -52,7 +52,7 @@ pub use time::filetime_to_min2000;
 pub use volume::VolumeInfo;
 pub use win::{
     BackgroundPriorityGuard, BalloonAlert, CleanRootReport, CommandOutcome, DeleteOutcomeKind,
-    INSTALL_BINARY_NAMES, InstallReport, ItemOutcome, LOW_SPACE_BYTES_THRESHOLD,
+    INSTALL_BINARY_NAMES, InstallReport, ItemOutcome, JournaledRecycle, LOW_SPACE_BYTES_THRESHOLD,
     LOW_SPACE_PCT_THRESHOLD, NamedPipeClient, NamedPipeServer, OsHandlerInfo,
     PROTECTED_INSTALL_SDDL, PipeImpersonationGuard, RecycleOutcome, RestorePointOutcome,
     SCHEDULED_TASK_NAME, SystemPreconditions, TRAY_FOOTPRINT_BUDGET_BYTES, TRAY_POLL_INTERVAL,
@@ -62,6 +62,6 @@ pub use win::{
     find_program_in_path, find_program_on_path, hidden_command, hidden_command_with_flags,
     install_binaries_to_dir, is_directory_user_writable, is_elevated, launch_elevated_helper,
     list_volumes, lookup_handler_clsid, move_to_recycle_bin, open_item, probe_preconditions,
-    purge_os_handler, reveal_in_explorer, run_clean_command, run_tray_check_once, run_tray_loop,
-    safe_clean_root, volume_info, volume_root_of,
+    purge_os_handler, recycle_and_journal, reveal_in_explorer, run_clean_command,
+    run_tray_check_once, run_tray_loop, safe_clean_root, volume_info, volume_root_of,
 };

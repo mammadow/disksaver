@@ -19,7 +19,7 @@ use windows::Win32::System::Ioctl::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
-use crate::win::util::{HandleGuard, to_wide, win32_err};
+use crate::win::util::{HandleGuard, path_to_wide_null, win32_err};
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
@@ -111,7 +111,7 @@ pub fn create_mount_point_junction(link_path: &Path, target_dir: &Path) -> Resul
         buffer[print_dest_start + i * 2 + 1] = b[1];
     }
 
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     // SAFETY: Opening link directory with FILE_FLAG_OPEN_REPARSE_POINT and FILE_FLAG_BACKUP_SEMANTICS
     // for issuing FSCTL_SET_REPARSE_POINT.
     let handle = unsafe {
@@ -163,7 +163,7 @@ pub fn create_mount_point_junction(link_path: &Path, target_dir: &Path) -> Resul
 
 /// Reads the target directory path from a directory junction.
 pub fn read_mount_point_target(link_path: &Path) -> Result<PathBuf> {
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     // SAFETY: Opening directory handle to query reparse point data.
     let handle = unsafe {
         CreateFileW(
@@ -262,7 +262,7 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
     // In Windows, removing a directory junction via RemoveDirectoryW removes the junction
     // point itself without recursing or touching the target contents.
     // We also attempt FSCTL_DELETE_REPARSE_POINT as an additional safeguard.
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(link_w.as_ptr()),
@@ -298,7 +298,8 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
         };
     }
 
-    if link_path.exists() {
+    // `exists()` would follow a link whose target is gone and skip the removal.
+    if fs::symlink_metadata(link_path).is_ok() {
         fs::remove_dir(link_path)?;
     }
 
@@ -308,7 +309,7 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
 /// Resolves the canonical final filesystem path of an existing directory (following junctions/reparse
 /// points) via `GetFinalPathNameByHandleW` (§8.6).
 pub fn resolve_final_path_by_handle(dir_path: &Path) -> Result<PathBuf> {
-    let dir_w = to_wide(&dir_path.to_string_lossy());
+    let dir_w = path_to_wide_null(dir_path);
     // SAFETY: Opening directory without FILE_FLAG_OPEN_REPARSE_POINT so Windows resolves
     // junctions/mount points to their target handle before querying GetFinalPathNameByHandleW.
     let handle = unsafe {

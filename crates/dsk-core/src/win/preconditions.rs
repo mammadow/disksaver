@@ -1,6 +1,7 @@
 //! Win32 runtime preconditions engine: processes, servicing, battery, and file locks.
 
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
@@ -210,8 +211,46 @@ pub fn power_status() -> (bool, Option<u8>) {
     (on_ac, battery_pct)
 }
 
-/// Identifies processes holding locks on the specified file or directory path.
+/// Files probed when a whole directory is checked for locks.
+const MAX_LOCK_PROBE_FILES: usize = 2_000;
+
+/// The files whose open handles stand for "`path` is in use": the file itself, or up to
+/// [`MAX_LOCK_PROBE_FILES`] files below a directory (links are not followed).
+fn lock_probe_files(path: &Path) -> Vec<PathBuf> {
+    if !path.is_dir() {
+        return vec![path.to_path_buf()];
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files.push(entry.path());
+                if files.len() >= MAX_LOCK_PROBE_FILES {
+                    return files;
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Identifies processes holding locks on a file, or on files inside a directory.
+///
+/// The Restart Manager only accepts files (a registered directory never reports anyone), so a
+/// directory is probed through the files it contains. A directory with more than
+/// [`MAX_LOCK_PROBE_FILES`] files is sampled: an empty result is a hint, not a guarantee.
 pub fn find_locking_processes(path: &Path) -> Vec<String> {
+    let probe = lock_probe_files(path);
+    if probe.is_empty() {
+        return Vec::new();
+    }
     let mut session_handle = 0u32;
     let mut session_key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
 
@@ -222,9 +261,11 @@ pub fn find_locking_processes(path: &Path) -> Vec<String> {
     }
     let _session_guard = RmSessionGuard(session_handle);
 
-    let path_str = path.to_string_lossy();
-    let path_w = to_wide(&path_str);
-    let files = [PCWSTR(path_w.as_ptr())];
+    let wide: Vec<Vec<u16>> = probe
+        .iter()
+        .map(|p| p.as_os_str().encode_wide().chain([0]).collect())
+        .collect();
+    let files: Vec<PCWSTR> = wide.iter().map(|w| PCWSTR(w.as_ptr())).collect();
 
     let reg_res = unsafe { RmRegisterResources(session_handle, Some(&files), None, None) };
     if reg_res != ERROR_SUCCESS {
@@ -238,12 +279,7 @@ pub fn find_locking_processes(path: &Path) -> Vec<String> {
 
     // Call RmGetList in a loop to handle ERROR_MORE_DATA
     for _ in 0..4 {
-        let (ptr, slice_opt) = if proc_info.is_empty() {
-            (None, None)
-        } else {
-            (Some(proc_info.as_mut_ptr()), Some(proc_info.as_mut_slice()))
-        };
-        let _ = slice_opt;
+        let ptr = (!proc_info.is_empty()).then(|| proc_info.as_mut_ptr());
 
         let res = unsafe {
             RmGetList(
@@ -292,6 +328,9 @@ pub fn find_locking_processes(path: &Path) -> Vec<String> {
 }
 
 /// Probes the full system preconditions.
+///
+/// If the process list cannot be read, `running_processes` stays empty and
+/// [`apply_preconditions`] treats every rule that depends on it as blocked.
 pub fn probe_preconditions() -> SystemPreconditions {
     let elevated = crate::win::is_elevated();
     let running_proc_set = running_processes().unwrap_or_default();
@@ -323,7 +362,18 @@ pub fn apply_preconditions(plan: &mut CleanPlan, pre: &SystemPreconditions, forc
             continue;
         }
 
-        // 2. Process check
+        // 2. Process check. At least this process is always running, so an empty list means the
+        //    probe failed: skip rather than clean files an app may have open.
+        let needs_process_list = !rule.preconditions.process_not_running.is_empty()
+            || rule.preconditions.check_servicing;
+        if needs_process_list && pre.running_processes.is_empty() {
+            plan.skipped.push(SkippedRule {
+                rule_id: rule.rule_id,
+                name: rule.name,
+                reason: "could not list running programs".to_string(),
+            });
+            continue;
+        }
         let mut blocked_proc = None;
         for p in &rule.preconditions.process_not_running {
             let p_lower = p.to_lowercase();
@@ -454,6 +504,25 @@ mod tests {
                 .iter()
                 .any(|l| l.to_lowercase().contains("dsk_core")),
             "expected current test process to lock open temp file, got {open_lockers:?}"
+        );
+    }
+
+    #[test]
+    fn find_locking_processes_sees_open_files_inside_a_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).expect("nested dirs");
+        let held = nested.join("held.bin");
+        std::fs::write(&held, b"x").expect("write");
+        assert!(find_locking_processes(dir.path()).is_empty());
+
+        let _open = std::fs::File::open(&held).expect("open");
+        let lockers = find_locking_processes(dir.path());
+        assert!(
+            lockers
+                .iter()
+                .any(|l| l.to_lowercase().contains("dsk_core")),
+            "expected the test process to be reported, got {lockers:?}"
         );
     }
 
@@ -646,6 +715,53 @@ mod tests {
         assert_eq!(plan2.rules[0].rule_id, "rule.battery");
         assert_eq!(plan2.total_est_bytes, 150 * 1024 * 1024);
         assert!(plan2.skipped.is_empty());
+    }
+
+    #[test]
+    fn unknown_process_list_blocks_rules_that_depend_on_it() {
+        let rule = |id: &str, procs: Vec<String>| PlannedRule {
+            rule_id: id.into(),
+            name: id.into(),
+            category: "apps".into(),
+            tier: RuleTier::Safe,
+            regenerable: true,
+            requires_admin: false,
+            method: RuleMethod::DeleteContents,
+            preconditions: PreconditionRule {
+                process_not_running: procs,
+                check_servicing: false,
+                exclude_names: vec![],
+            },
+            explain: "test".into(),
+            est_bytes: 1,
+            item_count: 1,
+            roots: vec![],
+            os_handler_bytes: None,
+            estimate: Default::default(),
+        };
+        let mut plan = CleanPlan {
+            version: 1,
+            scanned_path: r"C:\".to_string(),
+            volume_root: r"C:\".to_string(),
+            scan_method: ScanMethod::Dir,
+            total_est_bytes: 2,
+            rules: vec![
+                rule("needs.chrome.closed", vec!["chrome.exe".into()]),
+                rule("independent", vec![]),
+            ],
+            skipped: vec![],
+        };
+        let pre = SystemPreconditions {
+            elevated: false,
+            running_processes: FxHashSet::default(),
+            servicing_reason: None,
+            battery_pct: None,
+            on_ac_power: true,
+        };
+        apply_preconditions(&mut plan, &pre, false);
+        assert_eq!(plan.rules.len(), 1);
+        assert_eq!(plan.rules[0].rule_id, "independent");
+        assert_eq!(plan.skipped[0].reason, "could not list running programs");
     }
 
     #[test]
