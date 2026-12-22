@@ -804,69 +804,46 @@ impl DiskSaverApp {
                         });
                     } else {
                         ui_kit::inset_frame(&tokens).show(ui, |ui| {
-                            // Explicitly reset to top-down inside bottom_up footer layout so
-                            // status label stays above the UAC action button.
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
-                                if self.is_elevated || self.state.helper_connected {
+                            // The footer is laid out bottom-up, so the action comes before the label
+                            // above it. A nested top-down layout would take the whole sidebar.
+                            ui.set_width(ui.available_width());
+                            let connected = self.is_elevated || self.state.helper_connected;
+                            if !connected {
+                                if self.state.is_connecting_helper {
                                     ui.horizontal(|ui| {
-                                        ui_kit::icon_widget(
-                                            ui,
-                                            Icon::ShieldCheck,
-                                            15.0,
-                                            tokens.success,
-                                        );
-                                        let lbl = if self.is_elevated {
-                                            "Administrator"
-                                        } else {
-                                            "Admin Helper"
-                                        };
+                                        ui.spinner();
                                         ui.label(
-                                            RichText::new(lbl)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(tokens.success),
+                                            RichText::new("Waiting for UAC...")
+                                                .size(11.5)
+                                                .color(tokens.warning),
                                         );
                                     });
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        ui_kit::icon_widget(
-                                            ui,
-                                            Icon::Shield,
-                                            14.0,
-                                            tokens.text_secondary,
-                                        );
-                                        ui.label(
-                                            RichText::new("Standard User")
-                                                .size(12.0)
-                                                .color(tokens.text_secondary),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    if self.state.is_connecting_helper {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label(
-                                                RichText::new("Waiting for UAC...")
-                                                    .size(11.5)
-                                                    .color(tokens.warning),
-                                            );
-                                        });
-                                    } else if ui_kit::secondary_button(
-                                        ui,
-                                        "Unlock Admin (UAC)",
-                                        true,
-                                        &tokens,
-                                    )
-                                    .on_hover_text(
-                                        "Start the elevated helper: unlocks System rules, $MFT scans, and admin optimizers",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.state
-                                            .spawn_job(&mut self.worker, WorkerJob::ConnectHelper);
-                                    }
+                                } else if ui_kit::secondary_button(
+                                    ui,
+                                    "Unlock Admin (UAC)",
+                                    true,
+                                    &tokens,
+                                )
+                                .on_hover_text(
+                                    "Start the elevated helper: unlocks System rules, $MFT scans, and admin optimizers",
+                                )
+                                .clicked()
+                                {
+                                    self.state
+                                        .spawn_job(&mut self.worker, WorkerJob::ConnectHelper);
                                 }
+                                ui.add_space(4.0);
+                            }
+                            let (icon, label, color) = if self.is_elevated {
+                                (Icon::ShieldCheck, "Administrator", tokens.success)
+                            } else if self.state.helper_connected {
+                                (Icon::ShieldCheck, "Admin Helper", tokens.success)
+                            } else {
+                                (Icon::Shield, "Standard User", tokens.text_secondary)
+                            };
+                            ui.horizontal(|ui| {
+                                ui_kit::icon_widget(ui, icon, 15.0, color);
+                                ui.label(RichText::new(label).size(12.0).color(color));
                             });
                         });
                     }
@@ -1628,7 +1605,7 @@ impl DiskSaverApp {
                         });
                 });
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if ui_kit::primary_button(ui, "Done", true, &tokens).clicked() {
                         close = true;
                     }

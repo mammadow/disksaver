@@ -273,7 +273,7 @@ pub fn render(
     // Filter Bar & Bulk Selection
     ui_kit::inset_frame(tokens).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui_kit::row_from_right(ui, |ui| {
             if ui_kit::secondary_button(ui, "Select None", true, tokens).clicked() {
                 state.selected_rules.clear();
             }
@@ -451,9 +451,7 @@ pub fn render(
                                         .inner_margin(Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(Align::Center),
-                                                |ui| {
+                                            ui_kit::row_from_right(ui, |ui| {
                                                     if rule.requires_admin && !is_elevated {
                                                         ui_kit::icon_widget(
                                                             ui,
@@ -550,15 +548,15 @@ pub fn render(
                                                             }
                                                         },
                                                     );
-                                                },
-                                            );
+                                            });
                                         });
                                 }
                             });
                     });
             });
 
-            ui.add_space(gap);
+            // The row adds its own spacing after the left pane.
+ui.add_space(gap - ui.spacing().item_spacing.x);
 
             // Right Pane: "Why Safe?" Spec Sheet Inspector
             ui.vertical(|ui| {

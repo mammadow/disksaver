@@ -366,7 +366,13 @@ pub fn render_explore_controls(
 ) -> bool {
     let available = state.reclaim.is_some();
     let mut changed = false;
-    ui_kit::inline_divider(ui, tokens);
+    // Room for the label and both chips; a narrow window shows them on the next line.
+    const CONTROLS_WIDTH: f32 = 205.0;
+    if ui.available_size_before_wrap().x < CONTROLS_WIDTH {
+        ui.end_row();
+    } else {
+        ui_kit::inline_divider(ui, tokens);
+    }
     ui.label(
         RichText::new("Color:")
             .size(11.5)

@@ -287,7 +287,8 @@ pub fn render(
                 });
         });
 
-        ui.add_space(gap);
+        // The row adds its own spacing after the left pane.
+        ui.add_space(gap - ui.spacing().item_spacing.x);
 
         // Right Pane: Selected Run Items Audit Table
         ui.vertical(|ui| {
