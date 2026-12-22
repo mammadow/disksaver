@@ -125,7 +125,7 @@ pub fn render(
                     ui.set_width(ui.available_width());
                     ui.set_min_height(225.0);
                     ui.horizontal(|ui| {
-                        ui_kit::section_header(ui, "Current Scan Telemetry", None, tokens);
+                        ui_kit::section_header(ui, "Current Scan", None, tokens);
                         if let Some(ref report) = active_report {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 match report.method_used {

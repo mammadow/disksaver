@@ -43,3 +43,10 @@ cargo test -p dsk-core --test fixture_volume -- --ignored
 - **No Unchecked Deletion Paths:** All destructive operations must go through `dsk-core`'s handle-based anti-TOCTOU primitives (`FILE_FLAG_OPEN_REPARSE_POINT`, canonical path containment, FRN pinning, `DenyContext`, or `FOFX_RECYCLEONDELETE` with veto sink) and log to `ActionJournal`.
 - **No Network Calls or Telemetry:** DiskSaver operates 100% offline. Do not introduce outbound HTTP calls or analytics.
 - **Tests Required:** Bug fixes and new rules/commands should include unit or integration tests using synthetic temp fixtures (never touching the host user's `journal.db`, `growth.db`, or personal files).
+
+## Making a Release
+
+1. Set the new version in the root `Cargo.toml` and run `cargo update --workspace` so `Cargo.lock` follows.
+2. In `CHANGELOG.md`, move the entries under "Unreleased" to a new version section and update the links at the bottom. The release notes are taken from that section (`scripts/release-notes.ps1` shows them).
+3. Merge to `main`. The Release workflow can be started by hand to build and test the archive without publishing it.
+4. Push a tag such as `v0.2.0` on that commit. The Release workflow runs the checks, builds and signs the archive, and publishes the release.

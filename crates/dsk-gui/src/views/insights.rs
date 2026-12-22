@@ -425,7 +425,7 @@ fn render_projects_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
                             label: format!(
@@ -527,7 +527,7 @@ fn render_ai_models_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
                             label: format!("AI Model {}", m.model_name),
@@ -710,7 +710,7 @@ fn render_duplicates_subtab(
                 ui_kit::inset_frame(tokens).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for (idx, file) in group.files.iter().enumerate() {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui_kit::row_from_right(ui, |ui| {
                             if ui_kit::secondary_button(ui, "Reveal", true, tokens).clicked() {
                                 reveal_async(&file.path);
                             }
@@ -801,7 +801,7 @@ fn render_gaming_and_orphans_subtab(
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui_kit::row_from_right(ui, |ui| {
                         if let Some(ref sc) = g.shadercache_path
                             && ui_kit::danger_button(
                                 ui,
@@ -865,7 +865,7 @@ fn render_gaming_and_orphans_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
                             label: format!("Orphan folder {}", c.folder_name),
@@ -964,7 +964,7 @@ fn render_cold_data_subtab(
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
                             label: f
@@ -1029,7 +1029,7 @@ fn render_cold_data_subtab(
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::row_from_right(ui, |ui| {
                     if let Some(ref loc) = a.install_location
                         && ui_kit::secondary_button(ui, "Reveal Install Dir", true, tokens)
                             .clicked()

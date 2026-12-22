@@ -714,6 +714,22 @@ pub fn accent_card<R>(
     resp.inner
 }
 
+/// One row that is filled from its right edge.
+///
+/// `Ui::with_layout` with a centered right-to-left layout takes all the height that is left in its
+/// parent, so outside `Ui::horizontal` it would push everything below it off the page.
+pub fn row_from_right<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        row,
+        egui::Layout::right_to_left(Align::Center),
+        add_contents,
+    )
+}
+
 /// Theme-aware callout banner. Returns `true` when the close button was clicked.
 pub fn callout_banner(
     ui: &mut egui::Ui,
@@ -737,7 +753,7 @@ pub fn callout_banner(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if dismissible {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                row_from_right(ui, |ui| {
                     if icon_button(
                         ui,
                         Icon::Close,
@@ -1002,6 +1018,23 @@ pub fn chip_toggle(
     } else {
         RichText::new(label).size(11.5).color(text_col)
     };
+    // A wrapping row cannot see into the scope below, so a chip that no longer fits has to start
+    // the next line itself.
+    if ui.layout().main_wrap() {
+        let label_width = egui::WidgetText::from(text.clone())
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x;
+        let chip_width = label_width + 2.0 * ui.spacing().button_padding.x;
+        if chip_width > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
+    }
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = fill;
@@ -1012,7 +1045,8 @@ pub fn chip_toggle(
             egui::Button::new(text)
                 .fill(fill)
                 .stroke(stroke)
-                .corner_radius(CornerRadius::same(12)),
+                .corner_radius(CornerRadius::same(12))
+                .wrap_mode(egui::TextWrapMode::Extend),
         )
     })
     .inner
@@ -1406,6 +1440,68 @@ mod tests {
                 );
             });
             out.drop_without_applying_deltas();
+        }
+    }
+
+    /// Height that `add_contents` takes on an otherwise empty page of 1000 x 800 points.
+    fn height_on_page(add_contents: impl Fn(&mut egui::Ui)) -> f32 {
+        let ctx = egui::Context::default();
+        let page = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+            ..Default::default()
+        };
+        let mut height = 0.0;
+        let out = ctx.run_ui(page, |ui| {
+            let top = ui.cursor().top();
+            add_contents(ui);
+            height = ui.cursor().top() - top;
+        });
+        out.drop_without_applying_deltas();
+        height
+    }
+
+    #[test]
+    fn a_row_from_the_right_is_one_line_high() {
+        let height = height_on_page(|ui| {
+            row_from_right(ui, |ui| ui.label("right"));
+        });
+        assert!(height > 10.0 && height < 40.0, "row height {height}");
+    }
+
+    #[test]
+    fn chips_move_to_the_next_line_when_the_row_is_full() {
+        let tokens = ThemeTokens::dark();
+        let height = |chips: usize| {
+            height_on_page(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for _ in 0..chips {
+                        let chip = chip_toggle(ui, false, "Holding folder", None, &tokens);
+                        assert!(chip.rect.right() <= 1000.0, "chip at {:?}", chip.rect);
+                    }
+                });
+            })
+        };
+        let one_line = height(2);
+        assert!(one_line < 40.0, "row height {one_line}");
+        assert!(height(20) > 1.5 * one_line);
+    }
+
+    #[test]
+    fn a_dismissible_banner_does_not_fill_the_page() {
+        let tokens = ThemeTokens::dark();
+        for body in [None, Some("details")] {
+            let height = height_on_page(|ui| {
+                callout_banner(
+                    ui,
+                    &tokens,
+                    tokens.danger,
+                    Icon::Warning,
+                    "Error",
+                    body,
+                    true,
+                );
+            });
+            assert!(height > 20.0 && height < 90.0, "banner height {height}");
         }
     }
 }

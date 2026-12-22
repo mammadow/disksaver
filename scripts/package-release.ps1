@@ -47,6 +47,7 @@ try {
     )
     $docs = @(
         "README.md",
+        "CHANGELOG.md",
         "LICENSE-MIT",
         "LICENSE-APACHE"
     )

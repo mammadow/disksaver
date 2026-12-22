@@ -353,7 +353,7 @@ fn render_controls(
         };
         roots.retain(|r| r.exists());
 
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui_kit::row_from_right(ui, |ui| {
             if ui_kit::primary_button(ui, "Find Videos", !busy && !roots.is_empty(), tokens)
                 .on_hover_text("Scans the chosen drives (read-only) and inspects every big video")
                 .clicked()
@@ -733,7 +733,7 @@ fn render_table(
 
     ui_kit::card_frame(tokens).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui_kit::row_from_right(ui, |ui| {
             let can = !busy && !sel_paths.is_empty() && st.engine.is_some();
             if ui_kit::primary_button(
                 ui,

@@ -143,7 +143,7 @@ pub fn render(
 
     ui_kit::inset_frame(tokens).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui_kit::row_from_right(ui, |ui| {
             if ui_kit::icon_button(
                 ui,
                 Icon::Copy,
@@ -282,7 +282,7 @@ pub fn render(
         ui_kit::icon_widget(ui, Icon::Search, 14.0, tokens.text_secondary);
         let query_resp = ui.add(
             egui::TextEdit::singleline(&mut state.explore_filter.query)
-                .desired_width(150.0)
+                .desired_width(120.0)
                 .hint_text("Search name..."),
         );
         if query_resp.changed() {
@@ -865,7 +865,8 @@ pub fn render(
                 });
         });
 
-        ui.add_space(gap);
+        // The row adds its own spacing after the left pane.
+        ui.add_space(gap - ui.spacing().item_spacing.x);
 
         // Right Pane: Quick Inspector + Removable Findings + Extensions Breakdown
         ui.vertical(|ui| {
@@ -895,7 +896,7 @@ pub fn render(
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui_kit::row_from_right(ui, |ui| {
                                     ui_kit::pill_badge(
                                         ui,
                                         &format!("{} ({pct:.1}%)", fmt_bytes(eff)),
