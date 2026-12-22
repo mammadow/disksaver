@@ -55,7 +55,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml = "1.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
-zstd = "0.13"
+zstd = "0.14"
 
 [dev-dependencies]
 proptest = "1.6"
