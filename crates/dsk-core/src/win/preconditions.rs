@@ -3,13 +3,13 @@
 use std::path::Path;
 
 use rustc_hash::FxHashSet;
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_MULTI_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_MULTI_SZ, REG_VALUE_TYPE, RegOpenKeyExW,
     RegQueryValueExW,
 };
 use windows::Win32::System::RestartManager::{
@@ -19,49 +19,8 @@ use windows::Win32::System::RestartManager::{
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::clean::{CleanPlan, RuleMethod, SkippedRule};
-use crate::error::{DskError, Result};
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII guard for Win32 `HANDLE` values.
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-/// RAII guard for Win32 `HKEY` registry handles.
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if self.0 != HKEY::default() {
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
+use crate::error::Result;
+use crate::win::util::{HandleGuard, RegKeyGuard, to_wide, win32_err};
 
 /// RAII guard for Restart Manager sessions.
 struct RmSessionGuard(u32);

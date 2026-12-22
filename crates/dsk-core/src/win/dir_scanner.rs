@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustc_hash::FxHasher;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, SetLastError, WIN32_ERROR};
+use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
@@ -21,6 +21,7 @@ use crate::error::{DskError, Result};
 use crate::index::{EntryBatch, Index, IndexBuilder, NodeFlags, RawEntry};
 use crate::ntfs::{Phase, Progress, TAG_WOF, is_cloud_tag};
 use crate::volume::VolumeInfo;
+use crate::win::util::HandleGuard;
 
 /// Options controlling directory scanning behavior.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,18 +62,6 @@ impl DirScanOptions {
 pub struct DirScanOutput {
     pub index: Index,
     pub skipped: u64,
-}
-
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
 }
 
 #[inline]

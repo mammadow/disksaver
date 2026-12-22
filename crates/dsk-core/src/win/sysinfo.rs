@@ -14,7 +14,8 @@ use windows::Win32::System::Registry::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
-use crate::win::prefetch::{RegKeyGuard, open_reg_key_read, read_reg_dword, to_wide};
+use crate::win::prefetch::{open_reg_key_read, read_reg_dword};
+use crate::win::util::{RegKeyGuard, to_wide};
 
 const MEMORY_MANAGEMENT_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";

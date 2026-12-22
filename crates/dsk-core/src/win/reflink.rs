@@ -9,9 +9,7 @@ use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, CreateHardLinkW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
@@ -23,12 +21,12 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
+use crate::win::util::{HandleGuard, RegKeyGuard, to_wide};
 use crate::win::volume::{path_volume_mount_root, volume_info};
 use crate::win::wof::allocated_file_size;
 
@@ -36,36 +34,6 @@ const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 static TEMP_CLONE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: HandleGuard uniquely owns an open Win32 HANDLE until released.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: RegKeyGuard owns an open HKEY from RegOpenKeyExW.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
 
 fn has_blocked_read_attrs(attrs: u32) -> bool {
     let blocked = FILE_ATTRIBUTE_DIRECTORY.0

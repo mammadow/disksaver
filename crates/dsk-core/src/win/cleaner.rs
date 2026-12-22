@@ -6,16 +6,14 @@
 
 use std::ffi::c_void;
 use std::hash::Hasher;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-    GetLastError, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
@@ -37,6 +35,7 @@ use crate::clean::{DenyContext, FileIdKind, PlannedItem, PlannedRoot};
 use crate::error::{DskError, Result};
 use crate::ntfs::is_cloud_tag;
 use crate::time::filetime_to_min2000;
+use crate::win::util::{HandleGuard, path_to_wide_null};
 
 /// The disposition outcome of an individual item cleanup attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,69 +91,6 @@ impl CleanRootReport {
             detail,
         });
     }
-}
-
-/// RAII guard ensuring a Win32 HANDLE is closed when leaving scope.
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 is an active, open Win32 HANDLE uniquely owned by this guard.
-            // It has not been closed previously, and is valid until this CloseHandle call.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-/// Normalizes a filesystem path into an absolute, backslash-delimited, null-terminated
-/// UTF-16 wide string prefixed with `\\?\` (or `\\?\UNC\` for network shares).
-pub(crate) fn path_to_wide_null(p: &Path) -> Vec<u16> {
-    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
-
-    // Normalize forward slashes to backslashes
-    for c in &mut wide {
-        if *c == 0x002F {
-            *c = 0x005C;
-        }
-    }
-
-    let prefix_long = [0x005Cu16, 0x005C, 0x003F, 0x005C]; // \\?\
-    let prefix_unc = [
-        0x005Cu16, 0x005C, 0x003F, 0x005C, 0x0055, 0x004E, 0x0043, 0x005C,
-    ]; // \\?\UNC\
-
-    let mut out = if wide.starts_with(&prefix_unc) || wide.starts_with(&prefix_long) {
-        wide
-    } else if wide.starts_with(&[0x005Cu16, 0x005C]) {
-        let mut v = prefix_unc.to_vec();
-        v.extend_from_slice(&wide[2..]);
-        v
-    } else {
-        let mut v = prefix_long.to_vec();
-        v.extend_from_slice(&wide);
-        v
-    };
-
-    // Keep trailing backslash only if root is a drive root like \\?\C:\
-    let is_drive_root = out.len() == 7
-        && out.starts_with(&prefix_long)
-        && (out[4] as u8).is_ascii_alphabetic()
-        && out[5] == b':' as u16
-        && out[6] == 0x005C;
-    if !is_drive_root {
-        while out.len() > 1 && out.last() == Some(&0x005C) {
-            out.pop();
-        }
-    }
-
-    if out.last() != Some(&0) {
-        out.push(0);
-    }
-    out
 }
 
 /// Retrieves the canonical DOS path for an open file or directory handle using Win32

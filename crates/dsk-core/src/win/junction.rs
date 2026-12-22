@@ -7,9 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -21,38 +19,10 @@ use windows::Win32::System::Ioctl::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
+use crate::win::util::{HandleGuard, to_wide, win32_err};
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII handle guard ensuring handles are closed.
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 /// Canonicalizes a path into NT namespace format `\??\C:\...` required for NTFS Mount Points.
 fn to_nt_namespace_path(path: &Path) -> Result<(String, String)> {

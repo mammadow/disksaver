@@ -18,6 +18,7 @@ pub mod restore;
 pub mod sysinfo;
 pub mod tray;
 pub mod usn;
+mod util;
 pub mod volume;
 pub mod wof;
 pub mod wsl;

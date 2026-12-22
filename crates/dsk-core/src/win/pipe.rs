@@ -40,37 +40,7 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::clean::deny::normalize_win_path_str;
 use crate::error::{DskError, Result};
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII guard for `HANDLE` closing.
-#[derive(Debug)]
-pub(crate) struct HandleGuard(pub(crate) HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Closing valid Win32 kernel handle on drop.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+use crate::win::util::{HandleGuard, to_wide, win32_err};
 
 /// RAII guard for client impersonation ensuring unconditional `RevertToSelf()`.
 ///

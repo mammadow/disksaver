@@ -8,16 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-};
+use windows::Win32::Foundation::{E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT, COINIT_APARTMENTTHREADED,
-    COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSIDFromString, CoCreateInstance, CoTaskMemFree,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::LegacyWindowsEnvironmentFeatures::{
     EMPTY_VOLUME_CACHE_FLAGS, EVCF_REMOVEFROMLIST, IEmptyVolumeCache, IEmptyVolumeCache2,
@@ -26,6 +23,7 @@ use windows::Win32::UI::LegacyWindowsEnvironmentFeatures::{
 use windows::core::{Interface, PCWSTR, PWSTR};
 
 use crate::error::{DskError, Result};
+use crate::win::util::{ComApartmentGuard, RegKeyGuard, to_wide, win32_err};
 
 /// Public information about an enumerated or estimated VolumeCaches handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,72 +40,6 @@ pub struct CommandOutcome {
     pub ran: bool,
     pub exit_code: Option<i32>,
     pub detail: String,
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII guard for HKEY registry handles.
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if self.0 != HKEY::default() {
-            // SAFETY: self.0 is a valid open HKEY and is closed exactly once.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
-
-/// RAII guard for CoInitializeEx / CoUninitialize.
-pub(crate) struct ComApartmentGuard {
-    need_uninit: bool,
-}
-
-impl ComApartmentGuard {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: CoInitializeEx is called with standard STA flags for VolumeCache COM handlers.
-        let hr = unsafe {
-            CoInitializeEx(
-                None,
-                COINIT(COINIT_APARTMENTTHREADED.0 | COINIT_DISABLE_OLE1DDE.0),
-            )
-        };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self { need_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already belongs to an MTA apartment. Must NOT call CoUninitialize() on drop.
-            Ok(Self { need_uninit: false })
-        } else {
-            Err(win32_err("CoInitializeEx", hr.0 as u32))
-        }
-    }
-}
-
-impl Drop for ComApartmentGuard {
-    fn drop(&mut self) {
-        if self.need_uninit {
-            // SAFETY: CoUninitialize balances the successful S_OK/S_FALSE CoInitializeEx call.
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 /// RAII guard for PWSTR allocated by COM handlers via `CoTaskMemAlloc`.

@@ -11,30 +11,13 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
-    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryValueExW,
+    REG_SZ, REG_VALUE_TYPE, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 
 use crate::error::{DskError, Result};
+use crate::win::util::{RegKeyGuard, to_wide};
 use crate::win::volume::system32_dir;
-
-pub(crate) fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-pub(crate) struct RegKeyGuard(pub(crate) HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: RegKeyGuard owns an open HKEY acquired via RegOpenKeyExW.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
 
 struct LibraryGuard(HMODULE);
 

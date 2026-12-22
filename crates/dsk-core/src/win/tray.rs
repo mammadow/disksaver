@@ -40,6 +40,7 @@ use windows::core::{PCWSTR, w};
 use crate::error::{DskError, Result};
 use crate::volume::VolumeInfo;
 use crate::win::process::{BELOW_NORMAL_PRIORITY_CLASS, hidden_command, hidden_command_with_flags};
+use crate::win::util::to_wide;
 use crate::win::volume::{list_volumes, peak_working_set, system32_dir, volume_root_of};
 
 /// Alert threshold: fewer than 10 GiB free.
@@ -74,12 +75,6 @@ const IDM_EXIT: u32 = 1006;
 static TRAY_CLEAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Last announced set of low-space drives and when it was announced.
 static LAST_LOW_SPACE_ALERT: Mutex<Option<(BTreeSet<String>, Instant)>> = Mutex::new(None);
-
-fn to_wide(s: &str) -> Vec<u16> {
-    let mut out: Vec<u16> = s.encode_utf16().collect();
-    out.push(0);
-    out
-}
 
 fn write_utf16_fixed<const N: usize>(buf: &mut [u16; N], text: &str) {
     buf.fill(0);

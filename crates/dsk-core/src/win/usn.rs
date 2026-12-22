@@ -6,7 +6,7 @@ use std::io;
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
     ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
     ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     WIN32_ERROR,
@@ -35,24 +35,12 @@ use crate::ntfs::{
     FA_SYSTEM, TAG_WOF, is_cloud_tag,
 };
 use crate::time::filetime_to_min2000;
+use crate::win::util::HandleGuard;
 
 /// Hard upper bound on raw USN events before falling back to a sequential full MFT scan.
 pub const DEFAULT_MAX_USN_EVENTS: usize = 200_000;
 
-struct FileHandleGuard(HANDLE);
-
-impl Drop for FileHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0.0.is_null() {
-            // SAFETY: `self.0` was successfully returned by `CreateFileW` or `OpenFileById` and is closed once here.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn open_volume_raw_handle(volume_root: &str) -> Result<FileHandleGuard> {
+fn open_volume_raw_handle(volume_root: &str) -> Result<HandleGuard> {
     let trimmed = volume_root.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return Err(DskError::NotVolumeRoot(volume_root.to_string()));
@@ -74,7 +62,7 @@ fn open_volume_raw_handle(volume_root: &str) -> Result<FileHandleGuard> {
         )
     };
     match res {
-        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => Ok(FileHandleGuard(h)),
+        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => Ok(HandleGuard(h)),
         Ok(_) => Err(DskError::Io(io::Error::other(
             "CreateFileW returned invalid volume handle",
         ))),
@@ -222,7 +210,7 @@ fn stat_file_by_frn(vol_handle: HANDLE, frn: u64, cluster_size: u32) -> FrnStat 
     };
 
     let fh = match opened {
-        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => FileHandleGuard(h),
+        Ok(h) if h != INVALID_HANDLE_VALUE && !h.is_invalid() => HandleGuard(h),
         Ok(_) => return FrnStat::Deleted,
         Err(e) => {
             let code = WIN32_ERROR((e.code().0 as u32) & 0xFFFF);

@@ -20,9 +20,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
-};
+use windows::Win32::Foundation::{GetLastError, HLOCAL, LocalFree, WIN32_ERROR};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
     SetSecurityInfo,
@@ -44,6 +42,7 @@ use crate::error::{DskError, Result};
 use crate::win::pipe::{
     is_directory_user_renamable, is_directory_user_writable, sddl_grants_non_admin_write,
 };
+use crate::win::util::{HandleGuard, to_wide};
 use crate::win::volume::program_files_dir;
 
 /// Protected DACL applied to the DiskSaver install directory (`SYSTEM` & `Administrators`: Full;
@@ -97,10 +96,6 @@ fn to_wide_path(p: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn last_win32_error(ctx: &'static str) -> DskError {
     DskError::Win32 {
         ctx,
@@ -119,19 +114,6 @@ impl Drop for SecurityDescGuard {
                 let _ = LocalFree(Some(HLOCAL(self.0.0)));
             }
             self.0 = PSECURITY_DESCRIPTOR::default();
-        }
-    }
-}
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Closing a handle opened by `CreateFileW` in this module.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
         }
     }
 }
@@ -196,7 +178,7 @@ fn build_protected_sd() -> Result<ProtectedSd> {
 
 /// Opens an existing directory for `READ_CONTROL | WRITE_DAC | WRITE_OWNER` without following
 /// reparse points, and rejects anything that is not a plain directory.
-fn open_plain_directory_for_acl(dir: &Path) -> Result<OwnedHandle> {
+fn open_plain_directory_for_acl(dir: &Path) -> Result<HandleGuard> {
     let dir_w = to_wide_path(dir);
     // SAFETY: Opening a directory handle with BACKUP_SEMANTICS (required for directories) and
     // OPEN_REPARSE_POINT so a junction/symlink is opened itself rather than followed.
@@ -212,7 +194,7 @@ fn open_plain_directory_for_acl(dir: &Path) -> Result<OwnedHandle> {
         )
     }
     .map_err(|_| last_win32_error("CreateFileW(install_dir)"))?;
-    let handle = OwnedHandle(h);
+    let handle = HandleGuard(h);
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `handle` is a valid open handle and `info` is a properly sized out-structure.

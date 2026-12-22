@@ -29,10 +29,7 @@ use crate::error::{DskError, Result};
 use crate::ntfs::boot::{BootSector, parse_boot_sector};
 use crate::ntfs::mft::SectorReader;
 use crate::volume::VolumeInfo;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
+use crate::win::util::to_wide;
 
 fn win32_err(ctx: &'static str, err: windows::core::Error) -> DskError {
     let raw = err.code().0 as u32;

@@ -13,11 +13,8 @@ use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
 use crate::win::process::{hidden_command, hidden_command_with_flags};
+use crate::win::util::{HandleGuard, to_wide};
 use crate::win::volume::system32_dir;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
 
 /// RAII guard placing the current thread in Windows low-priority background I/O & CPU mode
 /// (`THREAD_MODE_BACKGROUND_BEGIN`) for WOF compression and restoring it on drop (§8.1).
@@ -205,31 +202,18 @@ const ATTR_SKIP_FOR_WOF: u32 = 0x0000_0004 // SYSTEM
     | 0x0004_0000 // RECALL_ON_OPEN
     | 0x0040_0000; // RECALL_ON_DATA_ACCESS
 
-struct OwnedHandle(windows::Win32::Foundation::HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: the handle was returned by CreateFileW and is closed exactly once.
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 fn open_for_wof(
     path: &Path,
     access: u32,
     share: u32,
     no_follow: bool,
-) -> std::result::Result<OwnedHandle, u32> {
+) -> std::result::Result<HandleGuard, u32> {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
         OPEN_EXISTING,
     };
-    let wide = crate::win::cleaner::path_to_wide_null(path);
-    // SAFETY: `wide` is NUL-terminated; the handle is owned by `OwnedHandle`.
+    let wide = crate::win::util::path_to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated; the handle is owned by `HandleGuard`.
     let h = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -246,7 +230,7 @@ fn open_for_wof(
         )
     };
     match h {
-        Ok(h) => Ok(OwnedHandle(h)),
+        Ok(h) => Ok(HandleGuard(h)),
         Err(e) => Err((e.code().0 as u32) & 0xFFFF),
     }
 }
