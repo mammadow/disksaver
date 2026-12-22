@@ -24,7 +24,8 @@ use crate::error::{DskError, Result};
 use crate::index::{Index, NodeFlags, NodeId, ROOT};
 use crate::win::recycle::move_to_recycle_bin;
 use crate::win::reflink::{
-    clone_file_extents_refs, file_stamp, open_cloud_safe_read, replace_with_readonly_hardlink,
+    clone_file_extents_refs, ensure_unchanged, file_stamp, open_cloud_safe_read,
+    replace_with_readonly_hardlink,
 };
 
 const PARTIAL_WINDOW_BYTES: usize = 4096;
@@ -877,22 +878,32 @@ pub fn remediate_duplicate_group(
         // reported per file instead of aborting the rest of the group.
         let result = match action {
             DupeRemediationAction::RecycleDuplicates => {
-                move_to_recycle_bin(&candidate.path, deny_ctx).and_then(|outcome| {
-                    let saved = if candidate.hardlinked {
-                        0
-                    } else {
-                        outcome.bytes_hint.max(est)
-                    };
-                    if let Some(ref mut j) = journal {
-                        j.record_manual_recycle(
-                            volume_root,
-                            &outcome.canonical_path,
-                            outcome.bytes_hint,
-                            saved.min(i64::MAX as u64) as i64,
-                        )?;
-                    }
-                    Ok(saved)
-                })
+                // Both copies must still be what was hashed: recycling the duplicate of a keeper
+                // that has since been edited or deleted would lose the only good copy.
+                ensure_unchanged(&canonical.path, Some(canonical_stamp))
+                    .and_then(|()| ensure_unchanged(&candidate.path, Some(cand_stamp)))
+                    .and_then(|()| move_to_recycle_bin(&candidate.path, deny_ctx))
+                    .map(|outcome| {
+                        let saved = if candidate.hardlinked {
+                            0
+                        } else {
+                            outcome.bytes_hint.max(est)
+                        };
+                        if let Some(ref mut j) = journal
+                            && let Err(e) = j.record_manual_recycle(
+                                volume_root,
+                                &outcome.canonical_path,
+                                outcome.bytes_hint,
+                                saved.min(i64::MAX as u64) as i64,
+                            )
+                        {
+                            notes.push(format!(
+                                "recycled '{}', but the journal could not be updated ({e})",
+                                candidate.path.display()
+                            ));
+                        }
+                        saved
+                    })
             }
             DupeRemediationAction::ReplaceWithHardlinks => replace_with_readonly_hardlink(
                 &candidate.path,

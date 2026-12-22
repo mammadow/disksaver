@@ -3,14 +3,13 @@
 //! Local AI model store and LLM/diffusion weight detector (§9.2).
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::clean::deny::{DenyContext, is_denied_path};
 use crate::index::{Index, NodeFlags, NodeId, ROOT};
-use crate::time::filetime_to_min2000;
+use crate::time::current_min2000;
 
 /// Known AI model storage ecosystems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -128,15 +127,10 @@ fn measure_model_subtree(index: &Index, root: NodeId, now_mins: u32) -> (u64, u6
 /// Scans an [`Index`] for AI/ML framework model stores and large standalone weight files (§9.2).
 pub fn scan_ai_models(index: &Index, min_bytes: u64) -> AiModelsReport {
     let deny_ctx = DenyContext::default();
-    let now_ft = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| 116_444_736_000_000_000u64.saturating_add(d.as_secs().saturating_mul(10_000_000)))
-        .unwrap_or(0);
-    let now_mins = filetime_to_min2000(now_ft);
+    let now_mins = current_min2000();
 
     let mut models = Vec::new();
     let mut stack = vec![ROOT];
-    let mut covered_stores: Vec<NodeId> = Vec::new();
 
     while let Some(node) = stack.pop() {
         let flags = index.flags(node);
@@ -185,7 +179,6 @@ pub fn scan_ai_models(index: &Index, min_bytes: u64) -> AiModelsReport {
                                 file_count: files,
                                 days_since_access: days,
                             });
-                            covered_stores.push(node);
                         }
                     }
                     continue;
@@ -226,7 +219,6 @@ pub fn scan_ai_models(index: &Index, min_bytes: u64) -> AiModelsReport {
         }
     }
 
-    let _ = covered_stores;
     models.sort_by_key(|m| std::cmp::Reverse(m.allocated_bytes));
     let total_allocated_bytes = models
         .iter()

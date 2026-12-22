@@ -60,18 +60,11 @@ fn main() {
                 };
                 let path = dsk_core::budget::default_config_path();
                 let mut cfg = dsk_core::budget::load_config(&path);
-                cfg.budget_gib = if val.eq_ignore_ascii_case("off") {
-                    None
-                } else {
-                    match val
-                        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-                        .parse::<u64>()
-                    {
-                        Ok(g) if (1..=10_000).contains(&g) => Some(g),
-                        _ => {
-                            eprintln!("error: --budget expects 1-10000 (GiB) or `off`");
-                            std::process::exit(2);
-                        }
+                cfg.budget_gib = match parse_budget(val) {
+                    Some(budget) => budget,
+                    None => {
+                        eprintln!("error: --budget expects 1-10000 (GiB) or `off`");
+                        std::process::exit(2);
                     }
                 };
                 if let Err(e) = dsk_core::budget::save_config(&path, &cfg) {
@@ -145,5 +138,36 @@ fn main() {
     if let Err(err) = run_tray_loop(TRAY_POLL_INTERVAL) {
         eprintln!("tray loop exited with error: {err}");
         std::process::exit(1);
+    }
+}
+
+/// `off` is `Some(None)`; `25`, `25G`, `25GB`, and `25 GiB` are `Some(Some(25))`. Other units are
+/// refused, so that `50TB` cannot turn into a 50 GiB budget.
+fn parse_budget(val: &str) -> Option<Option<u64>> {
+    let val = val.trim().to_ascii_lowercase();
+    if val == "off" {
+        return Some(None);
+    }
+    let number = ["gib", "gb", "g"]
+        .iter()
+        .find_map(|unit| val.strip_suffix(unit))
+        .unwrap_or(&val);
+    let gib: u64 = number.trim_end().parse().ok()?;
+    (1..=10_000).contains(&gib).then_some(Some(gib))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_budget;
+
+    #[test]
+    fn budget_accepts_gib_only() {
+        assert_eq!(parse_budget("OFF"), Some(None));
+        for ok in ["25", "25g", "25GB", "25 GiB"] {
+            assert_eq!(parse_budget(ok), Some(Some(25)), "{ok}");
+        }
+        for bad in ["50TB", "500MB", "0", "10001", "-5", "", "g"] {
+            assert_eq!(parse_budget(bad), None, "{bad:?}");
+        }
     }
 }

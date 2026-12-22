@@ -1195,7 +1195,12 @@ impl AppState {
                     && out.skipped == 0
                     && let (Some(hex), Some(rep)) = (pending, self.dupes_report.as_mut())
                 {
-                    rep.groups.retain(|g| g.blake3_hex != hex);
+                    let freed: u64 = rep
+                        .groups
+                        .extract_if(.., |g| g.blake3_hex == hex)
+                        .map(|g| g.reclaimable_bytes)
+                        .sum();
+                    rep.total_wasted_bytes = rep.total_wasted_bytes.saturating_sub(freed);
                 }
                 self.status_banner = Some(StatusBanner {
                     kind: if out.skipped > 0 {
@@ -1212,22 +1217,29 @@ impl AppState {
                 path,
                 freed_bytes: _,
                 dry_run,
+                warning,
             } => {
                 self.is_recycling = false;
                 if !dry_run {
                     self.prune_recycled_insight(&path);
                 }
-                self.status_banner = Some(StatusBanner {
-                    kind: BannerKind::Success,
-                    message: format!(
-                        "{}: {}",
-                        if dry_run {
-                            "Dry-run checked Recycle Bin target"
-                        } else {
-                            "Moved to Recycle Bin"
-                        },
-                        path.display()
-                    ),
+                self.status_banner = Some(match warning {
+                    Some(message) => StatusBanner {
+                        kind: BannerKind::Warning,
+                        message: format!("{}: {message}", path.display()),
+                    },
+                    None => StatusBanner {
+                        kind: BannerKind::Success,
+                        message: format!(
+                            "{}: {}",
+                            if dry_run {
+                                "Dry-run checked Recycle Bin target"
+                            } else {
+                                "Moved to Recycle Bin"
+                            },
+                            path.display()
+                        ),
+                    },
                 });
                 self.confirm_modal = None;
             }
@@ -2429,6 +2441,7 @@ mod tests {
             path: PathBuf::from(r"C:\dev\a\target"),
             freed_bytes: 1,
             dry_run: false,
+            warning: None,
         });
         assert!(!state.is_recycling);
         let arts = &state.insights_report.as_ref().unwrap().projects.artifacts;
@@ -2479,7 +2492,9 @@ mod tests {
                 notes: Vec::new(),
             },
         ));
-        let groups = &state.dupes_report.as_ref().unwrap().groups;
+        let report = state.dupes_report.as_ref().unwrap();
+        assert_eq!(report.total_wasted_bytes, 1);
+        let groups = &report.groups;
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].blake3_hex, "bb");
         assert!(!state.is_recycling);

@@ -8,17 +8,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    HLOCAL, LocalFree, WIN32_ERROR,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, LocalFree,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetFileSecurityW, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    DACL_SECURITY_INFORMATION, GetFileSecurityW, GetTokenInformation, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
@@ -31,46 +33,15 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessId, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::clean::deny::normalize_win_path_str;
 use crate::error::{DskError, Result};
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII guard for `HANDLE` closing.
-#[derive(Debug)]
-pub(crate) struct HandleGuard(pub(crate) HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Closing valid Win32 kernel handle on drop.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+use crate::win::util::{HandleGuard, path_to_wide_null, shell_execute, to_wide, win32_err};
 
 /// RAII guard for client impersonation ensuring unconditional `RevertToSelf()`.
 ///
@@ -271,13 +242,16 @@ impl NamedPipeServer {
     /// Creates the single first instance of a secure Named Pipe server with explicit DACL.
     ///
     /// The DACL grants full control strictly to `SYSTEM` (`SY`) and `Builtin Administrators` (`BA`),
-    /// and read/write access to the current interactive user's SID (`GRGW`) (§10.3).
+    /// and read/write access to the current interactive user's SID (`GRGW`) (§10.3). An elevated
+    /// server makes the Administrators group the owner, which clients check with
+    /// [`NamedPipeClient::verify_elevated_server`].
     pub fn create_first_instance(pipe_name: &str) -> Result<Self> {
         validate_local_pipe_name(pipe_name)?;
 
         // Fail closed: never widen the DACL to every interactive user (`IU`) if the token query fails.
         let self_sid = current_user_sid_string()?;
-        let mut sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{self_sid})");
+        let owner = if crate::is_elevated() { "O:BA" } else { "" };
+        let mut sddl = format!("{owner}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{self_sid})");
         if let Some(client_sid) = extract_client_sid_from_pipe_name(pipe_name)
             && !client_sid.eq_ignore_ascii_case(&self_sid)
         {
@@ -589,6 +563,53 @@ impl NamedPipeClient {
     }
 }
 
+impl NamedPipeClient {
+    /// Confirms that an elevated process created the pipe, before anything is sent over it.
+    ///
+    /// Any program running as the same user can create a pipe with the helper's name first. It
+    /// could then answer with made-up scan results or cleanup plans. Only an elevated process can
+    /// create an object owned by Administrators or SYSTEM, so the owner tells them apart.
+    pub fn verify_elevated_server(&self) -> Result<()> {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: Valid pipe handle (GENERIC_READ includes READ_CONTROL) and out-pointers.
+        let status = unsafe {
+            GetSecurityInfo(
+                self.handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        if status.is_err() {
+            return Err(win32_err("GetSecurityInfo(pipe)", status.0));
+        }
+        // SAFETY: `owner` points into `sd`, which stays allocated until LocalFree below.
+        let trusted = !owner.is_invalid()
+            && unsafe {
+                IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+                    || IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            };
+        // SAFETY: GetSecurityInfo allocated `sd` with LocalAlloc.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        if trusted {
+            Ok(())
+        } else {
+            Err(DskError::HelperAuth(
+                "the helper connection was opened by a program without administrator rights; \
+                 close other DiskSaver helpers and try again"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
 impl Drop for NamedPipeClient {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
@@ -847,7 +868,7 @@ pub fn sddl_allows_non_admin_rename(sddl: &str) -> bool {
 
 /// Reads the Owner + DACL of `path` (file or directory) as an SDDL string.
 pub fn query_path_owner_dacl_sddl(path: &Path) -> Result<String> {
-    let path_w = to_wide(&path.to_string_lossy());
+    let path_w = path_to_wide_null(path);
     let sec_info = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
     let mut needed = 0u32;
 
@@ -934,43 +955,8 @@ pub fn is_directory_user_renamable(dir: &Path) -> bool {
 pub fn launch_elevated_helper(helper_exe: &Path, pipe_name: &str) -> Result<u32> {
     validate_local_pipe_name(pipe_name)?;
 
-    let verb_w = to_wide("runas");
-    let exe_w = to_wide(&helper_exe.to_string_lossy());
     let params = format!("--pipe \"{pipe_name}\"");
-    let params_w = to_wide(&params);
-
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: core::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: PCWSTR(verb_w.as_ptr()),
-        lpFile: PCWSTR(exe_w.as_ptr()),
-        lpParameters: PCWSTR(params_w.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-
-    // SAFETY: Invoking ShellExecuteExW with verb 'runas' to trigger Windows UAC elevation prompt.
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok.is_err() {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_ACCESS_DENIED || err.0 == 1223 {
-            // ERROR_CANCELLED (user declined UAC)
-            return Err(DskError::Cancelled);
-        }
-        return Err(win32_err("ShellExecuteExW(runas)", err.0));
-    }
-
-    if info.hProcess.is_invalid() {
-        return Ok(0);
-    }
-
-    // SAFETY: info.hProcess is a valid process handle returned by ShellExecuteExW with SEE_MASK_NOCLOSEPROCESS.
-    let pid = unsafe { GetProcessId(info.hProcess) };
-    unsafe {
-        let _ = CloseHandle(info.hProcess);
-    }
-
-    Ok(pid)
+    Ok(shell_execute(Some("runas"), helper_exe, &params, SW_HIDE)?.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -1040,6 +1026,19 @@ pub(crate) mod tests {
 
         assert!(matches!(resp, HelperResponse::Pong { .. }));
         server_thread.join().expect("server thread finish");
+    }
+
+    #[test]
+    fn client_trusts_only_pipes_created_by_an_elevated_process() {
+        let pipe_name = format!(r"\\.\pipe\DiskSaverHelper_TestOwner_{}", std::process::id());
+        let _server = NamedPipeServer::create_first_instance(&pipe_name).expect("create server");
+        let client = NamedPipeClient::connect(&pipe_name, Duration::from_secs(5)).expect("connect");
+        // Developers run the tests unelevated, CI runs them elevated.
+        match client.verify_elevated_server() {
+            Ok(()) => assert!(crate::is_elevated()),
+            Err(DskError::HelperAuth(_)) => assert!(!crate::is_elevated()),
+            Err(e) => panic!("owner query failed: {e}"),
+        }
     }
 
     #[test]

@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    GENERIC_READ, GENERIC_WRITE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -20,7 +21,8 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD,
@@ -30,16 +32,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, IDYES, KillTimer,
     LoadIconW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR, MF_STRING,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::error::{DskError, Result};
 use crate::volume::VolumeInfo;
 use crate::win::process::{BELOW_NORMAL_PRIORITY_CLASS, hidden_command, hidden_command_with_flags};
+use crate::win::util::{HandleGuard, to_wide, win32_err};
 use crate::win::volume::{list_volumes, peak_working_set, system32_dir, volume_root_of};
 
 /// Alert threshold: fewer than 10 GiB free.
@@ -61,6 +64,8 @@ pub const TRAY_REALERT_PERIOD: Duration = Duration::from_secs(24 * 3600);
 const WM_TRAYICON: u32 = WM_APP + 1;
 /// Posted by the Safe Clean worker thread: `wparam` = CLI exit code (`u32::MAX` = not started).
 const WM_SAFE_CLEAN_DONE: u32 = WM_APP + 2;
+/// Posted by worker threads after adding to [`PENDING_NOTES`].
+const WM_NOTES_PENDING: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_POLL_ID: usize = 1;
 
@@ -72,14 +77,15 @@ const IDM_SCHEDULE_DISABLE: u32 = 1005;
 const IDM_EXIT: u32 = 1006;
 
 static TRAY_CLEAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static OFFENDER_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Id of the `TaskbarCreated` broadcast Explorer sends when it (re)starts; 0 = not registered.
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+/// Balloons (title, text) queued by worker threads; only the window thread may show them.
+static PENDING_NOTES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Serializes load-change-save cycles of the budget configuration inside this process.
+static BUDGET_CONFIG: Mutex<()> = Mutex::new(());
 /// Last announced set of low-space drives and when it was announced.
 static LAST_LOW_SPACE_ALERT: Mutex<Option<(BTreeSet<String>, Instant)>> = Mutex::new(None);
-
-fn to_wide(s: &str) -> Vec<u16> {
-    let mut out: Vec<u16> = s.encode_utf16().collect();
-    out.push(0);
-    out
-}
 
 fn write_utf16_fixed<const N: usize>(buf: &mut [u16; N], text: &str) {
     buf.fill(0);
@@ -285,32 +291,20 @@ pub fn attach_parent_console_for_cli_output() -> bool {
 }
 
 fn validate_hhmm(time_hhmm: &str) -> Result<&str> {
-    let bytes = time_hhmm.as_bytes();
-    if bytes.len() != 5 || bytes[2] != b':' {
-        return Err(DskError::Io(std::io::Error::new(
+    let valid = match time_hhmm.as_bytes() {
+        [h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => {
+            (h1 - b'0') * 10 + (h2 - b'0') <= 23 && *m1 <= b'5'
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(time_hhmm)
+    } else {
+        Err(DskError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("scheduled time must match HH:MM (got '{time_hhmm}')"),
-        )));
+            format!("scheduled time must be HH:MM between 00:00 and 23:59 (got '{time_hhmm}')"),
+        )))
     }
-    let hh: u8 = time_hhmm[0..2].parse().map_err(|_| {
-        DskError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid hour in HH:MM '{time_hhmm}'"),
-        ))
-    })?;
-    let mm: u8 = time_hhmm[3..5].parse().map_err(|_| {
-        DskError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid minute in HH:MM '{time_hhmm}'"),
-        ))
-    })?;
-    if hh > 23 || mm > 59 {
-        return Err(DskError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("scheduled time out of range 00:00..23:59 (got '{time_hhmm}')"),
-        )));
-    }
-    Ok(time_hhmm)
 }
 
 fn sibling_binary(name: &str) -> Result<PathBuf> {
@@ -435,27 +429,100 @@ impl Drop for WindowClassGuard {
     }
 }
 
-struct TrayIconGuard {
-    hwnd: HWND,
-    added: bool,
+/// Puts the DiskSaver icon into the notification area. Returns whether the shell accepted it.
+fn add_tray_icon(hwnd: HWND) -> bool {
+    // SAFETY: Loads a shared system icon and passes a fully initialized structure for `hwnd`.
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            ..Default::default()
+        };
+        write_utf16_fixed(&mut nid.szTip, "DiskSaver Background Monitor");
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
 }
 
-impl Drop for TrayIconGuard {
-    fn drop(&mut self) {
-        if self.added {
-            let nid = NOTIFYICONDATAW {
-                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: self.hwnd,
-                uID: TRAY_ICON_ID,
-                ..Default::default()
-            };
-            // SAFETY: Removing notification icon registered for `(hwnd, TRAY_ICON_ID)`.
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-            self.added = false;
+/// Must run while the window still exists; otherwise the icon lingers until the mouse passes it.
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    // SAFETY: Removing the notification icon registered for `(hwnd, TRAY_ICON_ID)`.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// The tray window as seen by worker threads: it can only be posted to. Posting fails harmlessly
+/// once the window is gone.
+#[derive(Clone, Copy)]
+struct TrayWindow(isize);
+
+impl TrayWindow {
+    fn new(hwnd: HWND) -> Self {
+        Self(hwnd.0 as isize)
+    }
+
+    fn post(self, msg: u32, wparam: usize) {
+        // SAFETY: PostMessageW accepts any window handle value and copies its arguments.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.0 as *mut core::ffi::c_void)),
+                msg,
+                WPARAM(wparam),
+                LPARAM(0),
+            );
         }
     }
+
+    /// Shows a warning balloon from a worker thread.
+    fn warn(self, title: &str, text: String) {
+        lock(&PENDING_NOTES).push((title.to_string(), text));
+        self.post(WM_NOTES_PENDING, 0);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Clears an "in flight" flag when the worker ends, also after a panic.
+struct ResetOnDrop(&'static AtomicBool);
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs `disksaver.exe` commands one after another in the background and reports the exit code of
+/// the first. The caller has set [`TRAY_CLEAN_IN_FLIGHT`]; the worker clears it.
+fn run_cli_in_background(hwnd: HWND, cli_exe: PathBuf, commands: Vec<Vec<String>>) {
+    let window = TrayWindow::new(hwnd);
+    let reset = ResetOnDrop(&TRAY_CLEAN_IN_FLIGHT);
+    std::thread::spawn(move || {
+        let _reset = reset;
+        let _bg = BackgroundPriorityGuard::try_enter();
+        let mut first_code = None;
+        for args in &commands {
+            let code = hidden_command_with_flags(&cli_exe, BELOW_NORMAL_PRIORITY_CLASS)
+                .args(args)
+                .status()
+                .map_or(u32::MAX, |st| st.code().map_or(u32::MAX - 1, |c| c as u32));
+            first_code.get_or_insert(code);
+        }
+        window.post(WM_SAFE_CLEAN_DONE, first_code.unwrap_or(u32::MAX) as usize);
+    });
 }
 
 struct MenuGuard(HMENU);
@@ -493,9 +560,7 @@ fn check_space_and_notify(hwnd: HWND, notify_when_healthy: bool) {
         Ok(report) => {
             let low: BTreeSet<String> = report.alerts.iter().map(|a| a.root.clone()).collect();
             let announce = {
-                let mut last = LAST_LOW_SPACE_ALERT
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut last = lock(&LAST_LOW_SPACE_ALERT);
                 let now = Instant::now();
                 let announce =
                     notify_when_healthy || should_notify_low_space(last.as_ref(), &low, now);
@@ -534,7 +599,7 @@ fn check_space_and_notify(hwnd: HWND, notify_when_healthy: bool) {
             // broken check would be invisible in the windowless release build.
             static LAST_ERR: Mutex<Option<String>> = Mutex::new(None);
             let text = format!("{err}");
-            let mut last = LAST_ERR.lock().unwrap_or_else(|p| p.into_inner());
+            let mut last = lock(&LAST_ERR);
             if notify_when_healthy || last.as_deref() != Some(text.as_str()) {
                 show_tray_balloon(hwnd, "DiskSaver Check Failed", &text, true);
                 *last = Some(text);
@@ -644,33 +709,15 @@ fn trigger_background_safe_clean(hwnd: HWND) {
         false,
     );
 
-    // HWND is not `Send`; the worker reports back by posting a message to the tray window.
-    let hwnd_raw = hwnd.0 as isize;
-    std::thread::spawn(move || {
-        struct ResetFlag;
-        impl Drop for ResetFlag {
-            fn drop(&mut self) {
-                TRAY_CLEAN_IN_FLIGHT.store(false, Ordering::Release);
-            }
-        }
-        let _reset = ResetFlag;
-        let _bg = BackgroundPriorityGuard::try_enter();
-        let code = hidden_command_with_flags(&cli_exe, BELOW_NORMAL_PRIORITY_CLASS)
-            .args(["clean", "--tier", "safe", "--yes", &drive])
-            .status()
-            .map(|st| st.code().map_or(u32::MAX - 1, |c| c as u32))
-            .unwrap_or(u32::MAX);
-        // SAFETY: Posting to the tray window owned by the message thread; if the window is
-        // already destroyed the call fails harmlessly.
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
-                WM_SAFE_CLEAN_DONE,
-                WPARAM(code as usize),
-                LPARAM(0),
-            );
-        }
-    });
+    run_cli_in_background(
+        hwnd,
+        cli_exe,
+        vec![
+            ["clean", "--tier", "safe", "--yes", &drive]
+                .map(String::from)
+                .to_vec(),
+        ],
+    );
 }
 
 fn unix_now() -> i64 {
@@ -682,91 +729,100 @@ fn unix_now() -> i64 {
 
 /// P9.9: hourly offender alerts and the opt-in free-space budget.
 fn keep_free_tick(hwnd: HWND) {
+    check_growing_folders(hwnd);
+    run_budget_if_due(hwnd);
+}
+
+/// Measures the usual offender folders at most hourly. Walking them can take minutes, so it runs
+/// on a worker thread and the menu stays responsive.
+fn check_growing_folders(hwnd: HWND) {
     use crate::budget::{
-        budget_run_due, default_config_path, load_config, measure_capped, offender_alerts,
+        default_config_path, interval_elapsed, load_config, measure_capped, offender_alerts,
         offender_paths, save_config,
     };
     let path = default_config_path();
-    let mut cfg = load_config(&path);
     let now = unix_now();
-    let mut changed = false;
-
-    if cfg.last_offender_check_unix.is_none_or(|t| now - t >= 3600) {
+    let due = |last: Option<i64>| last.is_none_or(|t| interval_elapsed(t, now, 3600));
+    if !due(load_config(&path).last_offender_check_unix)
+        || OFFENDER_CHECK_IN_FLIGHT.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let window = TrayWindow::new(hwnd);
+    let reset = ResetOnDrop(&OFFENDER_CHECK_IN_FLIGHT);
+    std::thread::spawn(move || {
+        let _reset = reset;
+        let _bg = BackgroundPriorityGuard::try_enter();
         let samples: Vec<(PathBuf, u64)> = offender_paths()
             .into_iter()
             .filter_map(|p| measure_capped(&p, 200_000).map(|b| (p, b)))
             .collect();
+
+        // Load only now: the owner may have changed the budget while the folders were measured.
+        let _config = lock(&BUDGET_CONFIG);
+        let mut cfg = load_config(&path);
         let alerts = offender_alerts(&mut cfg, &samples, now);
         cfg.last_offender_check_unix = Some(now);
-        changed = true;
+        let _ = save_config(&path, &cfg);
         if let Some(a) = alerts.first() {
-            show_tray_balloon(
-                hwnd,
+            window.warn(
                 "DiskSaver: a folder is growing fast",
-                &format!(
+                format!(
                     "{} grows {:.1} GiB/day (now {:.1} GiB). Open DiskSaver > Explore to check it.",
                     a.path.display(),
                     a.growth_per_day as f64 / (1u64 << 30) as f64,
                     a.bytes as f64 / (1u64 << 30) as f64
                 ),
-                true,
             );
         }
-    }
+    });
+}
 
+fn run_budget_if_due(hwnd: HWND) {
+    use crate::budget::{budget_run_due, default_config_path, load_config, save_config};
+    let path = default_config_path();
+    let now = unix_now();
     let drive = system_drive_root();
     let free = crate::win::volume::volume_info(&drive)
         .map(|v| v.free_bytes)
         .unwrap_or(u64::MAX);
     let (on_ac, _) = crate::win::preconditions::power_status();
-    if budget_run_due(&cfg, free, on_ac, now)
-        && !TRAY_CLEAN_IN_FLIGHT.load(Ordering::Acquire)
-        && let Some(cli_exe) = sibling_binary("disksaver.exe").ok().filter(|p| p.is_file())
-        && !TRAY_CLEAN_IN_FLIGHT.swap(true, Ordering::AcqRel)
-    {
+    if !budget_run_due(&load_config(&path), free, on_ac, now) {
+        return;
+    }
+    let Some(cli_exe) = sibling_binary("disksaver.exe").ok().filter(|p| p.is_file()) else {
+        return;
+    };
+    if TRAY_CLEAN_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let budget_gib = {
+        let _config = lock(&BUDGET_CONFIG);
+        let mut cfg = load_config(&path);
         cfg.last_budget_run_unix = Some(now);
-        changed = true;
-        show_tray_balloon(
-            hwnd,
-            "DiskSaver budget",
-            &format!(
-                "{drive} is below your {} GiB budget: running the safe reclaim and re-compressing updated folders (below-normal priority).",
-                cfg.budget_gib.unwrap_or(0)
-            ),
-            false,
-        );
-        let hwnd_raw = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            struct ResetFlag;
-            impl Drop for ResetFlag {
-                fn drop(&mut self) {
-                    TRAY_CLEAN_IN_FLIGHT.store(false, Ordering::Release);
-                }
-            }
-            let _reset = ResetFlag;
-            let _bg = BackgroundPriorityGuard::try_enter();
-            let code = hidden_command_with_flags(&cli_exe, BELOW_NORMAL_PRIORITY_CLASS)
-                .args(["reclaim", &drive, "--yes", "--no-compression"])
-                .status()
-                .map(|st| st.code().map_or(u32::MAX - 1, |c| c as u32))
-                .unwrap_or(u32::MAX);
-            let _ = hidden_command_with_flags(&cli_exe, BELOW_NORMAL_PRIORITY_CLASS)
-                .args(["optimize", "compress", "--reapply"])
-                .status();
-            // SAFETY: Posting to the tray window; harmless if it is gone.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
-                    WM_SAFE_CLEAN_DONE,
-                    WPARAM(code as usize),
-                    LPARAM(0),
-                );
-            }
-        });
-    }
-    if changed {
         let _ = save_config(&path, &cfg);
-    }
+        cfg.budget_gib.unwrap_or(0)
+    };
+    show_tray_balloon(
+        hwnd,
+        "DiskSaver budget",
+        &format!(
+            "{drive} is below your {budget_gib} GiB budget: running the safe reclaim and re-compressing updated folders (below-normal priority)."
+        ),
+        false,
+    );
+    run_cli_in_background(
+        hwnd,
+        cli_exe,
+        vec![
+            ["reclaim", &drive, "--yes", "--no-compression"]
+                .map(String::from)
+                .to_vec(),
+            ["optimize", "compress", "--reapply"]
+                .map(String::from)
+                .to_vec(),
+        ],
+    );
 }
 
 fn show_context_menu(hwnd: HWND) {
@@ -887,6 +943,13 @@ unsafe extern "system" fn tray_wnd_proc(
             show_tray_balloon(hwnd, "DiskSaver Safe Clean", &msg_text, warn);
             LRESULT(0)
         }
+        WM_NOTES_PENDING => {
+            let notes = std::mem::take(&mut *lock(&PENDING_NOTES));
+            for (title, text) in notes {
+                show_tray_balloon(hwnd, &title, &text, true);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_POLL_ID {
                 check_space_and_notify(hwnd, false);
@@ -895,10 +958,16 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             // SAFETY: Executed inside message loop shutdown on the owning window thread.
             unsafe {
                 PostQuitMessage(0);
             }
+            LRESULT(0)
+        }
+        // Explorer restarted and lost every icon.
+        _ if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) => {
+            add_tray_icon(hwnd);
             LRESULT(0)
         }
         // SAFETY: Standard fallback to Win32 default window procedure.
@@ -906,11 +975,30 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+/// Claims the per-session "tray is running" mutex. A second agent would show a second icon and
+/// repeat every alert and budget run.
+fn claim_single_instance(name: &str) -> Result<HandleGuard> {
+    let name_w = to_wide(name);
+    // SAFETY: Creates or opens a named mutex; the last-error value is read right after the call.
+    let (created, last_error) = unsafe {
+        let created = CreateMutexW(None, false, PCWSTR(name_w.as_ptr()));
+        (created, GetLastError())
+    };
+    let guard = HandleGuard(created.map_err(|_| win32_err("CreateMutexW", last_error.0))?);
+    if last_error == ERROR_ALREADY_EXISTS {
+        return Err(DskError::PreconditionFailed(
+            "the DiskSaver tray agent is already running".into(),
+        ));
+    }
+    Ok(guard)
+}
+
 /// Runs the lightweight Win32 system tray event loop until the user chooses **Exit**.
 ///
 /// The message thread enters [`BackgroundPriorityGuard`] (`THREAD_MODE_BACKGROUND_BEGIN`)
 /// and wakes only on tray mouse events or the periodic `poll_interval` timer.
 pub fn run_tray_loop(poll_interval: Duration) -> Result<()> {
+    let _instance = claim_single_instance(r"Local\DiskSaverTrayAgent")?;
     let _bg = BackgroundPriorityGuard::try_enter();
     let class_name = to_wide("DiskSaverTrayWindowClass");
 
@@ -967,33 +1055,28 @@ pub fn run_tray_loop(poll_interval: Duration) -> Result<()> {
             code: GetLastError().0,
         })?;
 
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAYICON,
-            hIcon: hicon,
-            ..Default::default()
-        };
-        write_utf16_fixed(&mut nid.szTip, "DiskSaver Background Monitor");
-        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
+        // At logon the agent can start before the taskbar is ready.
+        let added = (0..10).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            add_tray_icon(hwnd)
+        });
+        if !added {
+            let code = GetLastError().0;
             let _ = DestroyWindow(hwnd);
-            return Err(DskError::Win32 {
-                ctx: "Shell_NotifyIconW(NIM_ADD)",
-                code: GetLastError().0,
-            });
+            return Err(win32_err("Shell_NotifyIconW(NIM_ADD)", code));
         }
-        let _tray_guard = TrayIconGuard { hwnd, added: true };
 
         let interval_ms = poll_interval.as_millis().clamp(1_000, u128::from(u32::MAX)) as u32;
-        let timer_ok = SetTimer(Some(hwnd), TIMER_POLL_ID, interval_ms, None);
-        if timer_ok == 0 {
+        if SetTimer(Some(hwnd), TIMER_POLL_ID, interval_ms, None) == 0 {
+            let code = GetLastError().0;
             let _ = DestroyWindow(hwnd);
-            return Err(DskError::Win32 {
-                ctx: "SetTimer",
-                code: GetLastError().0,
-            });
+            return Err(win32_err("SetTimer", code));
         }
 
         // Perform an immediate initial low-space check.
@@ -1099,6 +1182,38 @@ mod tests {
             configure_scheduled_safe_clean(true, Some(cli), Some(r"C:\"), "25:99", true).is_err(),
             "out-of-range HH:MM must be rejected"
         );
+    }
+
+    #[test]
+    fn schedule_times_are_strict() {
+        for ok in ["00:00", "03:30", "23:59"] {
+            assert_eq!(validate_hhmm(ok).unwrap(), ok);
+        }
+        for bad in [
+            "24:00",
+            "12:60",
+            "+1:+2",
+            "1:30",
+            "12:3a",
+            "ab:cd",
+            "",
+            "\u{20ac}:00",
+            "0\u{e9}:00",
+        ] {
+            assert!(validate_hhmm(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_one_tray_agent_can_run() {
+        let name = format!(r"Local\DiskSaverTrayTest_{}", std::process::id());
+        let first = claim_single_instance(&name).expect("first instance");
+        assert!(matches!(
+            claim_single_instance(&name),
+            Err(DskError::PreconditionFailed(_))
+        ));
+        drop(first);
+        claim_single_instance(&name).expect("free again after the first one exits");
     }
 
     #[test]

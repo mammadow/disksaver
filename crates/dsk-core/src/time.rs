@@ -20,9 +20,31 @@ pub fn filetime_to_min2000(ft: u64) -> u32 {
     }
 }
 
+/// The current time as minutes since 2000-01-01 00:00:00 UTC.
+pub(crate) fn current_min2000() -> u32 {
+    let unix_minutes = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60);
+    u32::try_from(unix_minutes.saturating_sub(UNIX_MINUTES_AT_2000)).unwrap_or(u32::MAX)
+}
+
+/// Minutes from 1970-01-01 to 2000-01-01 (10,957 days).
+const UNIX_MINUTES_AT_2000: u64 = 10_957 * 1440;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_time_matches_the_filetime_scale() {
+        const FILETIME_AT_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+        assert_eq!(
+            (FILETIME_EPOCH_2000 - FILETIME_AT_UNIX_EPOCH) / INTERVALS_PER_MINUTE,
+            UNIX_MINUTES_AT_2000
+        );
+        // After 2026-01-01.
+        assert!(current_min2000() > 26 * 365 * 1440);
+    }
 
     #[test]
     fn filetime_epoch_2000_is_zero() {

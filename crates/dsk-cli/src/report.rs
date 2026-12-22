@@ -33,6 +33,20 @@ pub fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// Formats a change with an explicit sign (`+1.5 GiB`, `-20.0 MiB`).
+pub fn fmt_bytes_signed(delta: i64) -> String {
+    let sign = if delta < 0 { '-' } else { '+' };
+    format!("{sign}{}", fmt_bytes(delta.unsigned_abs()))
+}
+
+/// Drops the `\\?\` prefix of drive paths, which means nothing to readers.
+pub fn display_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
 /// Converts active `NodeFlags` bits into their string representation names.
 pub fn node_flags_to_vec(flags: NodeFlags) -> Vec<String> {
     let mut names = Vec::new();
@@ -297,6 +311,16 @@ mod tests {
         assert_eq!(fmt_bytes(0), "0 B");
         assert_eq!(fmt_bytes(1536), "1.5 KiB");
         assert_eq!(fmt_bytes(11_659_350_016), "10.9 GiB");
+    }
+
+    #[test]
+    fn signed_sizes_and_paths_are_readable() {
+        assert_eq!(fmt_bytes_signed(1536), "+1.5 KiB");
+        assert_eq!(fmt_bytes_signed(-1536), "-1.5 KiB");
+        assert_eq!(fmt_bytes_signed(i64::MIN), "-8192.0 PiB");
+        assert_eq!(display_path(r"\\?\C:\Users"), r"C:\Users");
+        assert_eq!(display_path(r"\\?\UNC\srv\x"), r"\\?\UNC\srv\x");
+        assert_eq!(display_path(r"D:\x"), r"D:\x");
     }
 
     #[test]

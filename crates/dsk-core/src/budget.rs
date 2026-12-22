@@ -70,7 +70,13 @@ pub fn budget_run_due(cfg: &TrayConfig, free_bytes: u64, on_ac: bool, now_unix: 
         && free_bytes < budget.saturating_mul(GIB)
         && cfg
             .last_budget_run_unix
-            .is_none_or(|t| now_unix - t >= BUDGET_MIN_INTERVAL_SECS)
+            .is_none_or(|t| interval_elapsed(t, now_unix, BUDGET_MIN_INTERVAL_SECS))
+}
+
+/// Whether `secs` have passed since `last`. A `last` in the future (the clock was corrected)
+/// counts as elapsed; waiting for the clock to catch up could take years.
+pub(crate) fn interval_elapsed(last: i64, now_unix: i64, secs: i64) -> bool {
+    now_unix < last || now_unix - last >= secs
 }
 
 /// Folders that are known to grow fast when something goes wrong or is left unchecked.
@@ -82,9 +88,9 @@ pub fn offender_paths() -> Vec<PathBuf> {
         out.push(local.join("CrashDumps"));
         out.push(local.join("D3DSCache"));
     }
-    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-        out.push(home.join("Videos").join("Captures"));
-        out.push(home.join("Videos").join("NVIDIA"));
+    if let Some(videos) = crate::win::decisions::UserLibrary::Videos.current_path() {
+        out.push(videos.join("Captures"));
+        out.push(videos.join("NVIDIA"));
     }
     for d in crate::win::wsl::registered_wsl_distros() {
         out.push(d.vhdx_path);
@@ -185,6 +191,10 @@ mod tests {
             "ran an hour ago"
         );
         assert!(budget_run_due(&cfg, 10 * GIB, true, 1000 + 25 * 3600));
+        assert!(
+            budget_run_due(&cfg, 10 * GIB, true, 500),
+            "the clock was set back"
+        );
     }
 
     #[test]

@@ -8,14 +8,13 @@
 //! overstated.
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::clean::deny::{DenyContext, is_denied_path};
 use crate::index::{Index, NodeFlags, NodeId, ROOT};
-use crate::time::filetime_to_min2000;
+use crate::time::current_min2000;
 
 /// Developer ecosystem classifications supported by project artifact discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,6 +97,14 @@ fn find_child_ext_ci(children: &[ChildEntry<'_>], ext_lower: &str) -> bool {
         .any(|c| !c.is_dir && c.name_lower.ends_with(ext_lower))
 }
 
+/// Whether `dir` directly contains a file (or folder) with this name.
+fn has_child(index: &Index, dir: NodeId, name: &str, is_dir: bool) -> bool {
+    index.children(dir).any(|c| {
+        index.flags(c).contains(NodeFlags::DIR) == is_dir
+            && index.name(c).eq_ignore_ascii_case(name)
+    })
+}
+
 fn classify_artifact_dir(
     index: &Index,
     dir_id: NodeId,
@@ -124,29 +131,9 @@ fn classify_artifact_dir(
         return Some((ProjectEcosystem::NodeJs, "package.json".to_string()));
     }
 
-    // Collect children of `dir_id` once if child marker inspection is needed
-    let dir_child_names: Vec<(String, bool)> = index
-        .children(dir_id)
-        .map(|cid| {
-            (
-                index.name(cid).to_ascii_lowercase(),
-                index.flags(cid).contains(NodeFlags::DIR),
-            )
-        })
-        .collect();
-    let dir_children: Vec<ChildEntry<'_>> = dir_child_names
-        .iter()
-        .map(|(n, d)| ChildEntry {
-            name_lower: n.as_str(),
-            is_dir: *d,
-        })
-        .collect();
-
     // 4. Python virtual environments require their own `pyvenv.cfg` (written by `venv`/`virtualenv`):
     //    a folder merely named `venv` next to `pyproject.toml` may hold anything.
-    if matches!(dir_name_lower, ".venv" | "venv")
-        && find_child_ci(&dir_children, "pyvenv.cfg", Some(false))
-    {
+    if matches!(dir_name_lower, ".venv" | "venv") && has_child(index, dir_id, "pyvenv.cfg", false) {
         return Some((ProjectEcosystem::Python, "pyvenv.cfg".to_string()));
     }
     // Python bytecode / tool caches require sibling `*.py` sources (or project files).
@@ -190,8 +177,8 @@ fn classify_artifact_dir(
     //    hold committed scripts or sources.
     if dir_name_lower == "build" || dir_name_lower.starts_with("cmake-build-") {
         let has_cmakelists = find_child_ci(siblings, "cmakelists.txt", Some(false));
-        let has_cmakecache = find_child_ci(&dir_children, "cmakecache.txt", Some(false))
-            || find_child_ci(&dir_children, "cmakefiles", Some(true));
+        let has_cmakecache = has_child(index, dir_id, "cmakecache.txt", false)
+            || has_child(index, dir_id, "cmakefiles", true);
         if has_cmakecache {
             let evidence = if has_cmakelists {
                 "CMakeLists.txt + CMakeCache.txt"
@@ -318,11 +305,7 @@ fn measure_subtree_hardlink_aware(
 /// supported ecosystems, respecting `DenyContext` and hard-link deduplication (§9.1).
 pub fn scan_project_artifacts(index: &Index, min_bytes: u64) -> ProjectScanReport {
     let deny_ctx = DenyContext::default();
-    let now_ft = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| 116_444_736_000_000_000u64.saturating_add(d.as_secs().saturating_mul(10_000_000)))
-        .unwrap_or(0);
-    let now_mins = filetime_to_min2000(now_ft);
+    let now_mins = current_min2000();
 
     // Pre-pass: count global hard-link occurrences by non-zero FileId so external links
     // (such as pnpm store links shared across projects) never inflate reclaimable_bytes.

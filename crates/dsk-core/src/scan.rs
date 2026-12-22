@@ -15,7 +15,6 @@ use crate::win::{
     volume_root_of,
 };
 
-/// Method used or requested for volume scanning.
 use crate::index::snapshot::{
     SnapshotMeta, default_snapshot_dir, load_snapshot_verified, save_snapshot_atomic,
     snapshot_path_for_volume,
@@ -23,6 +22,7 @@ use crate::index::snapshot::{
 use crate::ntfs::usn::{UsnDelta, validate_usn_continuity};
 use crate::win::usn::{DEFAULT_MAX_USN_EVENTS, query_usn_journal, read_usn_deltas_since};
 
+/// Method used or requested for volume scanning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ScanMethod {
@@ -170,6 +170,27 @@ fn execute_dir(
     Ok((dir_out.index, dir_out.skipped))
 }
 
+/// Volume information for a folder: that of its drive when it has a letter.
+fn enclosing_volume(path: &Path) -> VolumeInfo {
+    use std::path::{Component, Prefix};
+
+    std::path::absolute(path)
+        .ok()
+        .and_then(|abs| match abs.components().next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    volume_info(&format!("{}:\\", d as char)).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| VolumeInfo {
+            cluster_size: 4096,
+            ..Default::default()
+        })
+}
+
 /// Scans a directory or volume into an [`Index`].
 pub fn scan_volume(
     path: &Path,
@@ -177,55 +198,11 @@ pub fn scan_volume(
     progress: &(dyn Fn(Progress) + Sync),
     cancel: &AtomicBool,
 ) -> Result<ScanReport> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
-
-    let start = Instant::now();
-    let vol_root = volume_root_of(path);
-
-    if opts.method == ScanMethod::Mft && vol_root.is_none() {
-        return Err(DskError::NotVolumeRoot(path.display().to_string()));
-    }
-
-    let vol = if let Some(ref r) = vol_root {
-        volume_info(r)?
-    } else {
-        std::fs::metadata(path)?;
-        let enclosing_vol = std::path::absolute(path).ok().and_then(|abs| {
-            abs.components().next().and_then(|comp| {
-                if let std::path::Component::Prefix(prefix) = comp {
-                    match prefix.kind() {
-                        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
-                            let drive_root = format!("{}:\\", d as char);
-                            volume_info(&drive_root).ok()
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            })
-        });
-        enclosing_vol.unwrap_or_else(|| VolumeInfo {
-            cluster_size: 4096,
-            ..Default::default()
-        })
-    };
-
-    let chosen = choose_method(
-        opts.method,
-        vol_root.as_deref(),
-        &vol.fs_name,
-        is_elevated(),
-    )?;
-
-    scan_volume_chosen(
-        path, opts, vol_root, vol, chosen, None, start, progress, cancel,
-    )
+    scan_volume_with_cache_dir(path, opts, None, progress, cancel)
 }
 
 /// Scans a path or volume using an explicit snapshot cache directory (useful for isolated tests).
+/// `None` is the default directory.
 pub fn scan_volume_with_cache_dir(
     path: &Path,
     opts: &ScanOptions,
@@ -240,35 +217,17 @@ pub fn scan_volume_with_cache_dir(
     let start = Instant::now();
     let vol_root = volume_root_of(path);
 
-    if (opts.method == ScanMethod::Mft || opts.method == ScanMethod::UsnIncremental)
-        && vol_root.is_none()
-    {
+    let needs_volume = matches!(opts.method, ScanMethod::Mft | ScanMethod::UsnIncremental);
+    if needs_volume && vol_root.is_none() {
         return Err(DskError::NotVolumeRoot(path.display().to_string()));
     }
 
-    let vol = if let Some(ref r) = vol_root {
-        volume_info(r)?
-    } else {
-        std::fs::metadata(path)?;
-        let enclosing_vol = std::path::absolute(path).ok().and_then(|abs| {
-            abs.components().next().and_then(|comp| {
-                if let std::path::Component::Prefix(prefix) = comp {
-                    match prefix.kind() {
-                        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
-                            let drive_root = format!("{}:\\", d as char);
-                            volume_info(&drive_root).ok()
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            })
-        });
-        enclosing_vol.unwrap_or_else(|| VolumeInfo {
-            cluster_size: 4096,
-            ..Default::default()
-        })
+    let vol = match &vol_root {
+        Some(root) => volume_info(root)?,
+        None => {
+            std::fs::metadata(path)?;
+            enclosing_volume(path)
+        }
     };
 
     let chosen = choose_method(

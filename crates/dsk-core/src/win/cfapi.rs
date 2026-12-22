@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::CloudFilters::{
     CF_DEHYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
     CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_STANDARD_INFO, CfDehydratePlaceholder,
@@ -20,41 +20,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII handle guard ensuring handles are closed.
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+use crate::win::util::{HandleGuard, path_to_wide_null, win32_err};
 
 /// Checks whether a cloud placeholder file is fully in-sync with the remote provider.
 ///
 /// Returns `true` if and only if `InSyncState == CF_IN_SYNC_STATE_IN_SYNC`.
 pub fn is_placeholder_in_sync(path: &Path) -> Result<bool> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     // SAFETY: Querying file attributes for null-terminated path before opening placeholder handle.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -133,7 +105,7 @@ fn query_standard_placeholder_info(handle: HANDLE) -> Option<CF_PLACEHOLDER_STAN
 ///
 /// Returns `Ok(freed_bytes)` or an error if the file is not in sync or cannot be dehydrated.
 pub fn dehydrate_placeholder_file(path: &Path) -> Result<u64> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
 
     // SAFETY: Inspecting file attributes to reject missing targets or directories up front.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };

@@ -11,7 +11,7 @@ use crate::clean::deny::{DenyContext, is_denied_path, is_under_root, normalize_w
 use crate::clean::rules::{PreconditionRule, RuleDef, RuleMethod, RuleTier, expand_path_template};
 use crate::index::{Index, NodeFlags, NodeId, ROOT};
 use crate::scan::ScanMethod;
-use crate::time::filetime_to_min2000;
+use crate::time::current_min2000;
 use crate::win::volume_root_of;
 
 /// Identifier pinning kind used to validate files prior to deletion.
@@ -455,16 +455,7 @@ pub fn build_plan_from_index(
         ScanMethod::Dir | ScanMethod::Auto => FileIdKind::FxHash128,
     };
 
-    let now_min = opts.now_min2000.unwrap_or_else(|| {
-        let ft =
-            match std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH) {
-                Ok(d) => 116_444_736_000_000_000u64
-                    .saturating_add(d.as_secs().saturating_mul(10_000_000))
-                    .saturating_add((d.subsec_nanos() / 100) as u64),
-                Err(_) => 0,
-            };
-        filetime_to_min2000(ft)
-    });
+    let now_min = opts.now_min2000.unwrap_or_else(current_min2000);
 
     let mut plan_rules = Vec::new();
     let mut plan_skipped = Vec::new();

@@ -103,6 +103,71 @@ fn normalize_stem(s: &str) -> String {
         .collect()
 }
 
+/// Known Folder GUIDs that UserAssist writes in place of a path prefix.
+const USER_ASSIST_FOLDERS: &[(&str, &str)] = &[
+    ("{6d809377-6af0-444b-8957-a3773f02200e}", r"\program files"),
+    (
+        "{7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e}",
+        r"\program files (x86)",
+    ),
+    (
+        "{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}",
+        r"\windows\system32",
+    ),
+    (
+        "{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}",
+        r"\windows\syswow64",
+    ),
+    ("{f38bf404-1d43-42f2-9305-67de0b28fc23}", r"\windows"),
+];
+
+/// Folders shared by many programs. As an install location they say nothing about one app.
+const SHARED_INSTALL_FOLDERS: &[&str] = &[
+    "",
+    r"\program files",
+    r"\program files (x86)",
+    r"\program files\common files",
+    r"\program files (x86)\common files",
+    r"\windows",
+    r"\windows\system32",
+    r"\windows\syswow64",
+];
+
+/// Lower-case path without its volume, so that `C:\App`, `\Device\HarddiskVolume3\App` (BAM)
+/// and `{Known Folder GUID}\App` (UserAssist) can be compared. `None` for anything else, such as
+/// a Store app id.
+fn volume_relative_lower(raw: &str) -> Option<String> {
+    let lower = raw
+        .trim()
+        .trim_matches('"')
+        .to_lowercase()
+        .replace('/', "\\");
+    let lower = lower.strip_prefix(r"\\?\").unwrap_or(&lower);
+    let relative = if let Some(rest) = lower.strip_prefix(r"\device\harddiskvolume") {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            .to_string()
+    } else if let Some((folder, rest)) = USER_ASSIST_FOLDERS
+        .iter()
+        .find_map(|(guid, folder)| Some((folder, lower.strip_prefix(guid)?)))
+    {
+        format!("{folder}{rest}")
+    } else {
+        let (drive, rest) = lower.split_once(':')?;
+        if drive.len() != 1 {
+            return None;
+        }
+        rest.to_string()
+    };
+    (relative.is_empty() || relative.starts_with('\\'))
+        .then(|| relative.trim_end_matches('\\').to_string())
+}
+
+/// Whether the volume-relative `path` is `folder` or lies below it.
+fn is_within(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
 fn collect_dir_footprint_and_touch(index: &Index, root: NodeId) -> (u64, u32) {
     let mut stack = vec![root];
     let mut seen_fids: FxHashSet<u64> = FxHashSet::default();
@@ -278,23 +343,28 @@ pub fn scan_cold_data(
 
     let mut telemetry_by_stem: FxHashMap<String, ExecObs> = FxHashMap::default();
     let mut bam_paths: Vec<(String, u64)> = Vec::new();
-    let mut ua_names: Vec<(String, u32, u64)> = Vec::new();
+    let mut ua_paths: Vec<(String, u32, u64)> = Vec::new();
 
     for entry in user_assist {
+        // Explorer also keeps entries it never filled in. They say nothing about use, and
+        // counting them as history would score an app by its install date alone.
+        if entry.last_exec_filetime == 0 && entry.run_count == 0 {
+            continue;
+        }
+        // Windows 11 often records when a program ran but not how often.
+        let run_count = entry.run_count.max(1);
         let stem = normalize_stem(&entry.decoded_name);
         if !stem.is_empty() {
             let e = telemetry_by_stem.entry(stem).or_default();
             e.latest_ft = e.latest_ft.max(entry.last_exec_filetime);
-            e.runs = e.runs.saturating_add(entry.run_count);
+            e.runs = e.runs.saturating_add(run_count);
             if !e.sources.contains(&"UserAssist") {
                 e.sources.push("UserAssist");
             }
         }
-        ua_names.push((
-            entry.decoded_name.to_ascii_lowercase(),
-            entry.run_count,
-            entry.last_exec_filetime,
-        ));
+        if let Some(path) = volume_relative_lower(&entry.decoded_name) {
+            ua_paths.push((path, run_count, entry.last_exec_filetime));
+        }
     }
 
     for entry in bam {
@@ -307,10 +377,9 @@ pub fn scan_cold_data(
                 e.sources.push("BAM");
             }
         }
-        bam_paths.push((
-            entry.exe_path.to_ascii_lowercase(),
-            entry.last_exec_filetime,
-        ));
+        if let Some(path) = volume_relative_lower(&entry.exe_path) {
+            bam_paths.push((path, entry.last_exec_filetime));
+        }
     }
 
     for pf in prefetch {
@@ -397,7 +466,6 @@ pub fn scan_cold_data(
         }
 
         if let Some(ref loc) = app.install_location {
-            let loc_lower = loc.to_string_lossy().to_ascii_lowercase();
             let leaf_norm = loc
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -414,23 +482,32 @@ pub fn scan_cold_data(
                     }
                 }
             }
-            for (bp, bft) in &bam_paths {
-                if bp.contains(&loc_lower) {
-                    latest_ft = latest_ft.max(*bft);
-                    observed_runs = observed_runs.max(1);
-                    if !sources.contains(&"BAM") {
-                        sources.push("BAM");
+
+            // Programs started from inside the install folder, whatever their file name is.
+            let install_dir = volume_relative_lower(&loc.to_string_lossy())
+                .filter(|d| !SHARED_INSTALL_FOLDERS.contains(&d.as_str()));
+            if let Some(dir) = &install_dir {
+                for (path, ft) in &bam_paths {
+                    if is_within(path, dir) {
+                        latest_ft = latest_ft.max(*ft);
+                        observed_runs = observed_runs.max(1);
+                        if !sources.contains(&"BAM") {
+                            sources.push("BAM");
+                        }
                     }
                 }
-            }
-            for (ua_n, u_runs, uft) in &ua_names {
-                if ua_n.contains(&loc_lower) {
-                    latest_ft = latest_ft.max(*uft);
-                    observed_runs = observed_runs.saturating_add(*u_runs);
-                    if !sources.contains(&"UserAssist") {
-                        sources.push("UserAssist");
+                let mut started = 0u32;
+                for (path, runs, ft) in &ua_paths {
+                    if is_within(path, dir) {
+                        latest_ft = latest_ft.max(*ft);
+                        started = started.saturating_add(*runs);
+                        if !sources.contains(&"UserAssist") {
+                            sources.push("UserAssist");
+                        }
                     }
                 }
+                // The name lookups above may already have counted these launches.
+                observed_runs = observed_runs.max(started);
             }
         }
 
@@ -776,6 +853,89 @@ mod tests {
         assert_eq!(report.cold_apps[0].app_name, "DormantCAD");
         assert!(report.cold_apps[0].telemetry_note.contains("Prefetch"));
         assert_eq!(report.unscored_apps, 0);
+    }
+
+    #[test]
+    fn telemetry_paths_compare_without_their_volume() {
+        let git = Some(r"\program files\git\cmd\git.exe".to_string());
+        for raw in [
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"\\?\C:\Program Files\Git\cmd\git.exe",
+            r"\Device\HarddiskVolume12\Program Files\Git\cmd\git.exe",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Git\cmd\git.exe",
+        ] {
+            assert_eq!(volume_relative_lower(raw), git, "{raw}");
+        }
+        assert_eq!(volume_relative_lower(r"D:\"), Some(String::new()));
+        for raw in [
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            r"{00000000-0000-0000-0000-000000000000}\x.exe",
+            "UEME_CTLSESSION",
+            "",
+        ] {
+            assert_eq!(volume_relative_lower(raw), None, "{raw}");
+        }
+
+        assert!(is_within(r"\apps\one\a.exe", r"\apps\one"));
+        assert!(is_within(r"\apps\one", r"\apps\one"));
+        assert!(!is_within(r"\apps\one more\a.exe", r"\apps\one"));
+    }
+
+    #[test]
+    fn programs_started_from_the_install_folder_keep_an_app_off_the_cold_list() {
+        let now = current_min2000();
+        let ft =
+            |days: u32| FILETIME_EPOCH_2000 + u64::from(now - days * 1440) * INTERVALS_PER_MINUTE;
+        let index = index_with_files(&[
+            (
+                r"C:\Program Files\Vendor Suite\bin\vs.exe",
+                500_000_000,
+                ft(400),
+            ),
+            (r"C:\Program Files\Vendor\bin\v.exe", 500_000_000, ft(400)),
+        ]);
+        let app = |name: &str, dir: &str| InstalledAppRecord {
+            name: name.to_string(),
+            publisher: None,
+            install_location: Some(PathBuf::from(dir)),
+            source: InstalledAppSource::Win32Uninstall,
+            system_component: false,
+        };
+        let apps = [
+            app("Editor Studio", r"C:\Program Files\Vendor Suite\"),
+            app("Other Product", r"C:\Program Files\Vendor"),
+        ];
+        let bam = [BamEntry {
+            exe_path: r"\Device\HarddiskVolume3\Program Files\Vendor Suite\bin\vs.exe".into(),
+            last_exec_filetime: ft(1),
+        }];
+        let cold = |ua: &[UserAssistEntry], bam: &[BamEntry]| -> Vec<String> {
+            scan_cold_data(&index, &apps, ua, bam, &[], Some(false), u64::MAX, 90)
+                .cold_apps
+                .into_iter()
+                .map(|a| a.app_name)
+                .collect()
+        };
+        // "Vendor" is not kept by a program inside "Vendor Suite".
+        assert_eq!(cold(&[], &bam), ["Other Product"]);
+
+        let ua = [UserAssistEntry {
+            decoded_name: r"{6D809377-6AF0-444B-8957-A3773F02200E}\Vendor\bin\v.exe".into(),
+            run_count: 7,
+            last_exec_filetime: ft(2),
+        }];
+        assert!(cold(&ua, &bam).is_empty());
+
+        // An entry without a time or a count is no history: with nothing else to go by, the app
+        // is left unscored instead of being called unused.
+        let blank = [UserAssistEntry {
+            run_count: 0,
+            last_exec_filetime: 0,
+            ..ua[0].clone()
+        }];
+        let report = scan_cold_data(&index, &apps, &blank, &[], &[], None, u64::MAX, 90);
+        assert!(report.cold_apps.is_empty());
+        assert_eq!(report.unscored_apps, 2);
     }
 
     /// Builds a `C:\` index from `(path, bytes, mtime_filetime)` file entries, creating parent

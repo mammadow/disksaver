@@ -36,7 +36,7 @@
 - **Non-Destructive Storage Optimizers (`optimize`, `dupes`, `insights`):**
   - **VHDX / WSL2 / Docker Compaction:** Inspects VHDX block allocation tables and ext4 superblocks read-only, runs guest `fstrim` when enabled, and compacts virtual disks cleanly.
   - **Transparent WOF Compression & CompactOS:** Byte-weighted sampling estimates savings before applying per-file `WofSetFileDataLocation` at background priority (reversible via `--undo`).
-  - **System Tunables, Dehydration & Relocation:** Guided hibernation/pagefile/VSS/Reserved Storage sizing, CloudFiles placeholder dehydration, junction-based folder relocation (`relocate` / `undo-relocate`), BLAKE3 duplicate remediation (`recycle` / `hardlink` / `reflink`), and storage intelligence (projects, AI models, games, orphans, cold files).
+  - **System Tunables, Dehydration & Relocation:** Guided hibernation/pagefile/VSS/Reserved Storage sizing, CloudFiles placeholder dehydration, junction-based folder relocation that rolls back if files change meanwhile (`relocate` / `undo-relocate`), BLAKE3 duplicate remediation (`recycle` / `hardlink` / `reflink`), and storage intelligence (projects, AI models, games, orphans, cold files).
 - **Verified GPU Video Compressor (`videos`):**
   - Discovers oversized, inefficiently encoded videos across drives while skipping system/app/game directories and holding back duplicate pairs.
   - Encodes via the user's own `ffmpeg` (AV1 or HEVC; NVENC / QSV / AMF / CPU) at below-normal priority, pausing for full-screen games and stopping on battery.
@@ -140,6 +140,10 @@ Run `disksaver --help` or `disksaver <command> --help` for full option details a
 # Schedule or remove a per-user weekly Safe Clean task
 .\target\release\disksaver-tray.exe --schedule-clean --volume C:\ --time 03:00
 .\target\release\disksaver-tray.exe --unschedule-clean
+
+# Keep at least 25 GiB free on the system drive (safe reclaim, at most daily, on AC power)
+.\target\release\disksaver-tray.exe --budget 25
+.\target\release\disksaver-tray.exe --budget off
 ```
 
 ### Exit Codes
@@ -159,8 +163,8 @@ Run `disksaver --help` or `disksaver <command> --help` for full option details a
 2. **Handle-Based Anti-TOCTOU Deletion:** Targets are opened with `FILE_FLAG_OPEN_REPARSE_POINT`, verified via `GetFinalPathNameByHandleW` containment and `GetFileInformationByHandleEx(FileIdInfo)` inode pinning, and deleted via `FileDispositionInfoEx`.
 3. **Cloud Placeholder Protection:** Files marked with `IO_REPARSE_TAG_CLOUD*`, `IO_REPARSE_TAG_ONEDRIVE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, or `FILE_ATTRIBUTE_OFFLINE` are skipped—both so remote files are never hydrated unintentionally and because deleting a synced file (even a fully downloaded one) would delete the cloud copy too.
 4. **Guarded Recycle Bin Integration:** Manual and Insights recycling uses COM `IFileOperation` with `FOFX_RECYCLEONDELETE` plus a vetoing `IFileOperationProgressSink`—if the Shell cannot route an item to the Recycle Bin, the operation aborts rather than permanently deleting it.
-5. **Intent-Only Elevated Helper:** `dsk-helper.exe` validates client binary locations and pipe ACLs, executes only pinned intents (never arbitrary client paths or `PATH`-resolved tools), and logs under caller impersonation. Cancelling (or closing) the client stops an elevated scan or cleanup at its next checkpoint.
-6. **Zero Telemetry & 100% Local State:** All snapshots (`.dsi`), cleanup journals (`journal.db`), and growth rollups (`growth.db`) live exclusively under `%LOCALAPPDATA%\DiskSaver` with zero outbound network connections.
+5. **Intent-Only Elevated Helper:** `dsk-helper.exe` validates client binary locations and pipe ACLs (and clients verify that the pipe belongs to an elevated process), executes only pinned intents (never arbitrary client paths or `PATH`-resolved tools), and logs under caller impersonation. Cancelling (or closing) the client stops an elevated scan or cleanup at its next checkpoint.
+6. **Zero Telemetry & 100% Local State:** All snapshots (`.dsi`), cleanup journals (`journal.db`), and growth rollups (`growth.db`) live under `%LOCALAPPDATA%\DiskSaver`, and the tray settings and hunt ignore list under `%APPDATA%\DiskSaver`, with zero outbound network connections.
 
 ---
 
@@ -191,5 +195,6 @@ Measured on Windows 11 `x86_64` with NVMe SSD storage (release builds):
 ## Contributing, Security & License
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions, test suites, and code standards.
+- See [CHANGELOG.md](CHANGELOG.md) for what changed between versions.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and security architecture details.
 - Dual-licensed under either of [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), at your option.

@@ -5,14 +5,11 @@
 
 use std::path::Path;
 
+use crate::win::util::to_wide;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::core::PCWSTR;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
 
 /// Product strings from an executable's version resource.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

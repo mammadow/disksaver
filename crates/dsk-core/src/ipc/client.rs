@@ -74,6 +74,7 @@ pub fn connect_or_launch_helper(timeout: Duration) -> Result<NamedPipeClient> {
         }
     };
 
+    client.verify_elevated_server()?;
     write_frame(&mut client, &HelperRequest::Ping, MAX_CONTROL_FRAME_BYTES)?;
     match read_frame::<_, HelperResponse>(&mut client, MAX_CONTROL_FRAME_BYTES)? {
         HelperResponse::Pong { version, .. } => {

@@ -331,9 +331,6 @@ struct PendingEntry {
     kind: PendingKind,
 }
 
-/// Coalesces chronological raw USN journal records into minimal per-link operations,
-/// collapsing repeated writes, pairing `RENAME_OLD_NAME`/`RENAME_NEW_NAME`,
-/// cancelling ephemeral create+delete pairs, and filtering internal `$Extend` metadata noise.
 /// Index of the earliest `RENAME_OLD_NAME` record whose `RENAME_NEW_NAME` partner is not in
 /// `records` (same metafile filter as [`coalesce_usn_records`]).
 pub fn first_unmatched_rename_old(records: &[UsnRecord]) -> Option<usize> {
@@ -381,6 +378,9 @@ pub fn rewind_unpaired_rename_tail(
     Ok(rewind_to.min(cursor))
 }
 
+/// Coalesces chronological raw USN journal records into minimal per-link operations,
+/// collapsing repeated writes, pairing `RENAME_OLD_NAME`/`RENAME_NEW_NAME`,
+/// cancelling ephemeral create+delete pairs, and filtering internal `$Extend` metadata noise.
 pub fn coalesce_usn_records(records: &[UsnRecord]) -> Vec<CoalescedUsnOp> {
     let mut seq = 0u64;
     let mut entries: FxHashMap<(u64, u64, String), PendingEntry> = FxHashMap::default();

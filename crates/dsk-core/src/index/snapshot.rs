@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DskError, Result};
 use crate::index::codec::{decode_scan_report, encode_scan_report};
+use crate::index::hashing::{HashingReader, HashingWriter};
 use crate::scan::ScanReport;
 
 /// Magic header identifying DiskSaver zstd-compressed index snapshots.
@@ -81,47 +82,6 @@ pub fn snapshot_path_for_volume(dir: &Path, volume_root: &str, volume_serial: u3
     dir.join(format!("{san}_{volume_serial:08x}.dsi"))
 }
 
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: blake3::Hasher,
-}
-
-impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: blake3::Hasher::new(),
-        }
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct HashingReader<'a, R: Read> {
-    inner: &'a mut R,
-    hasher: &'a mut blake3::Hasher,
-}
-
-impl<R: Read> Read for HashingReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.hasher.update(&buf[..n]);
-        }
-        Ok(n)
-    }
-}
-
 struct TempFileGuard {
     path: PathBuf,
     committed: bool,
@@ -186,7 +146,7 @@ pub fn save_snapshot_atomic(path: &Path, meta: &SnapshotMeta, report: &ScanRepor
         }
 
         hw.flush()?;
-        let digest = hw.hasher.finalize();
+        let digest = hw.hash();
         let mut bw = hw.inner;
         bw.write_all(digest.as_bytes())?;
         bw.flush()?;
@@ -214,14 +174,10 @@ pub fn load_snapshot_verified(path: &Path) -> Result<(SnapshotMeta, ScanReport)>
 
     let body_len = file_len - 32;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut hasher = blake3::Hasher::new();
 
-    let (meta, report, extra_uncompressed, remaining_container) = {
+    let (meta, report, extra_uncompressed, remaining_container, actual_digest) = {
         let mut bounded = reader.by_ref().take(body_len);
-        let mut hr = HashingReader {
-            inner: &mut bounded,
-            hasher: &mut hasher,
-        };
+        let mut hr = HashingReader::new(&mut bounded);
 
         let mut magic = [0u8; 8];
         hr.read_exact(&mut magic)?;
@@ -260,8 +216,15 @@ pub fn load_snapshot_verified(path: &Path) -> Result<(SnapshotMeta, ScanReport)>
         let mut probe = [0u8; 1];
         let extra_uncompressed = zdec.read(&mut probe)? as u64;
         drop(zdec);
+        let digest = hr.hash();
         let remaining_container = bounded.limit();
-        (meta, report, extra_uncompressed, remaining_container)
+        (
+            meta,
+            report,
+            extra_uncompressed,
+            remaining_container,
+            digest,
+        )
     };
 
     if extra_uncompressed > 0 || remaining_container > 0 {
@@ -279,7 +242,6 @@ pub fn load_snapshot_verified(path: &Path) -> Result<(SnapshotMeta, ScanReport)>
         ));
     }
 
-    let actual_digest = hasher.finalize();
     if actual_digest != blake3::Hash::from(expected_trailer) {
         return Err(DskError::Ipc("snapshot BLAKE3 digest mismatch".into()));
     }

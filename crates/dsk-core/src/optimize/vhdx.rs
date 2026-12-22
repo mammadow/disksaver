@@ -4,7 +4,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,6 +19,7 @@ use crate::win::cleaner::final_path_by_handle;
 use crate::win::preconditions::find_locking_processes;
 use crate::win::process::hidden_command;
 use crate::win::volume::system32_dir;
+use crate::win::wof::allocated_file_size;
 use crate::win::wsl::{WslDistro, registered_wsl_distros};
 
 /// Type/provenance of a discovered virtual disk container.
@@ -351,6 +352,56 @@ pub fn is_valid_distro_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// The registered WSL distro whose disk is `vhdx_path` and that can be trimmed from inside.
+/// Docker Desktop manages its own disks and is never trimmed from here.
+pub fn trimmable_distro(vhdx_path: &Path) -> Option<String> {
+    distro_for_vhdx(vhdx_path, &registered_wsl_distros())
+        .map(|d| d.name.clone())
+        .filter(|n| !n.eq_ignore_ascii_case("docker-desktop"))
+}
+
+const FILE_ATTRIBUTE_SPARSE: u32 = 0x200;
+const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x800;
+const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
+
+/// How a virtual disk gives space back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactRoute {
+    /// Rewritten by `diskpart compact vdisk`.
+    Diskpart,
+    /// Already sparse: blocks are released as soon as the guest trims them, and diskpart refuses
+    /// the file.
+    GuestTrimOnly,
+}
+
+/// Picks the route from the file's attributes, before WSL is shut down. diskpart rejects virtual
+/// disks that are sparse, NTFS-compressed, or encrypted.
+fn compact_route(attributes: u32, will_trim: bool) -> Result<CompactRoute> {
+    if attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED) != 0 {
+        return Err(DskError::Optimize(
+            "Windows cannot compact a virtual disk that is NTFS-compressed or encrypted; turn that off in the file's Properties > Advanced first"
+                .to_string(),
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_SPARSE == 0 {
+        return Ok(CompactRoute::Diskpart);
+    }
+    if will_trim {
+        return Ok(CompactRoute::GuestTrimOnly);
+    }
+    Err(DskError::Optimize(
+        "this virtual disk is already sparse: Windows gives its space back when Linux trims free blocks, so there is nothing to compact (run `fstrim -av` inside the distro)"
+            .to_string(),
+    ))
+}
+
+/// Space the file really occupies; a sparse disk can be far smaller than its length.
+fn disk_usage(path: &Path) -> u64 {
+    allocated_file_size(path)
+        .or_else(|_| std::fs::metadata(path).map(|m| m.len()))
+        .unwrap_or(0)
+}
+
 /// [`compact_vhdx`] with an optional in-guest trim (P9.4).
 pub fn compact_vhdx_with(
     vhdx_path: &Path,
@@ -366,9 +417,10 @@ pub fn compact_vhdx_with(
         }
     }
     let start = Instant::now();
-    let before_alloc = std::fs::metadata(vhdx_path).map(|m| m.len()).unwrap_or(0);
-
     let script = build_diskpart_compact_script(vhdx_path)?;
+    let attributes = std::fs::metadata(vhdx_path)?.file_attributes();
+    let route = compact_route(attributes, opts.trim_distro.is_some())?;
+    let before_alloc = disk_usage(vhdx_path);
 
     if dry_run {
         return Ok(VhdxCompactReport {
@@ -430,31 +482,32 @@ pub fn compact_vhdx_with(
         )));
     }
 
-    // 3. Optional sparse mode toggle via pinned System32 wsl.exe
-    let mut sparse_ok = false;
-    if let Some(distro) = enable_wsl_sparse {
-        let out = hidden_command(&wsl_bin)
+    // 3. Run the script through a pinned, swap-proof script file.
+    if route == CompactRoute::Diskpart {
+        let out = run_diskpart_script(&diskpart_bin, &script)?;
+        if !out.status.success() {
+            // diskpart `/s` stops at the first failing command, which can leave the disk attached
+            // read-only (WSL then refuses to start): always attempt a detach.
+            if let Ok(detach) = build_diskpart_detach_script(vhdx_path) {
+                let _ = run_diskpart_script(&diskpart_bin, &detach);
+            }
+            let err_text = String::from_utf8_lossy(&out.stdout).to_string();
+            return Err(DskError::Optimize(format!("diskpart failed: {err_text}")));
+        }
+    }
+
+    // 4. Optional sparse mode via pinned System32 wsl.exe. Last, because diskpart refuses a disk
+    //    that is already sparse.
+    let sparse_ok = match enable_wsl_sparse {
+        _ if route == CompactRoute::GuestTrimOnly => true,
+        Some(distro) => hidden_command(&wsl_bin)
             .args(["--manage", distro, "--set-sparse", "true"])
-            .output();
-        if let Ok(res) = out {
-            sparse_ok = res.status.success();
-        }
-    }
+            .output()
+            .is_ok_and(|res| res.status.success()),
+        None => false,
+    };
 
-    // 4. Run the script through a pinned, swap-proof script file.
-    let out = run_diskpart_script(&diskpart_bin, &script)?;
-
-    if !out.status.success() {
-        // diskpart `/s` stops at the first failing command, which can leave the disk attached
-        // read-only (WSL then refuses to start): always attempt a detach.
-        if let Ok(detach) = build_diskpart_detach_script(vhdx_path) {
-            let _ = run_diskpart_script(&diskpart_bin, &detach);
-        }
-        let err_text = String::from_utf8_lossy(&out.stdout).to_string();
-        return Err(DskError::Optimize(format!("diskpart failed: {err_text}")));
-    }
-
-    let after_alloc = std::fs::metadata(vhdx_path).map(|m| m.len()).unwrap_or(0);
+    let after_alloc = disk_usage(vhdx_path);
     let freed = before_alloc.saturating_sub(after_alloc);
 
     Ok(VhdxCompactReport {
@@ -657,5 +710,37 @@ mod tests {
         let path = pinned.path.clone();
         drop(pinned);
         assert!(!path.exists(), "pinned script must be deleted on drop");
+    }
+
+    #[test]
+    fn compact_route_avoids_diskpart_for_disks_it_refuses() {
+        const ARCHIVE: u32 = 0x20;
+        assert_eq!(
+            compact_route(ARCHIVE, false).unwrap(),
+            CompactRoute::Diskpart
+        );
+        assert_eq!(
+            compact_route(ARCHIVE | FILE_ATTRIBUTE_SPARSE, true).unwrap(),
+            CompactRoute::GuestTrimOnly
+        );
+        let err = compact_route(FILE_ATTRIBUTE_SPARSE, false).unwrap_err();
+        assert!(err.to_string().contains("already sparse"), "{err}");
+        for attr in [FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED] {
+            assert!(compact_route(attr, true).is_err());
+        }
+    }
+
+    #[test]
+    fn dry_run_reports_real_disk_usage_and_missing_disks_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("vm.vhdx");
+        std::fs::write(&disk, vec![7u8; 100_000]).unwrap();
+        let rep = compact_vhdx(&disk, None, true).unwrap();
+        assert!(rep.dry_run && rep.freed_bytes == 0);
+        assert_eq!(
+            rep.before_allocated_bytes,
+            allocated_file_size(&disk).unwrap()
+        );
+        assert!(compact_vhdx(&dir.path().join("gone.vhdx"), None, true).is_err());
     }
 }

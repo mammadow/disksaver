@@ -5,7 +5,12 @@
 //! Relocates large folders (game libraries, model caches, Docker data, SDKs) to another drive,
 //! verifies 100% of copied files via length + XXH3_64 checksums, creates directory junctions,
 //! and logs reversible records in `ActionJournal`.
+//!
+//! The original is deleted only after it has been renamed out of the way (which fails while any
+//! program has a file in it open) and re-checked against what was copied, so a file saved during
+//! the copy is never lost.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
@@ -43,6 +48,7 @@ fn is_unsafe_relocation_entry(file_attributes: u32, is_symlink: bool) -> bool {
 /// Staging and backup folder prefixes.
 const STAGING_PREFIX: &str = ".disksaver-staging-";
 const BACKUP_PREFIX: &str = ".disksaver-bak-";
+const RESTORE_PREFIX: &str = ".disksaver-restore-";
 
 /// Minimum free space headroom required on target drive (512 MiB).
 const MIN_FREE_SPACE_HEADROOM: u64 = 512 * 1024 * 1024;
@@ -67,6 +73,100 @@ pub struct RelocationReport {
     pub file_count: u64,
     pub elapsed_ms: u64,
     pub dry_run: bool,
+    /// Something the user should know although the operation succeeded (for example a leftover
+    /// copy that could not be deleted and still takes space).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Size and last-write time (FILETIME) of a copied file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: u64,
+}
+
+/// What a tree looked like while it was being copied: relative path to the file's stamp, or
+/// `None` for a directory.
+#[derive(Debug, Default)]
+struct TreeManifest {
+    entries: BTreeMap<PathBuf, Option<FileStamp>>,
+    bytes: u64,
+    files: u64,
+}
+
+impl TreeManifest {
+    /// Compares `dir` with the recorded tree and describes the first difference: a file that was
+    /// added, changed, or removed since it was copied.
+    fn first_difference(&self, dir: &Path) -> Result<Option<String>> {
+        let mut seen = 0usize;
+        let mut stack = vec![PathBuf::new()];
+        while let Some(rel_dir) = stack.pop() {
+            for entry in fs::read_dir(dir.join(&rel_dir))? {
+                let entry = entry?;
+                let rel = rel_dir.join(entry.file_name());
+                let meta = fs::symlink_metadata(entry.path())?;
+                let now = meta.is_file().then(|| FileStamp {
+                    len: meta.len(),
+                    modified: meta.last_write_time(),
+                });
+                match self.entries.get(&rel) {
+                    None => return Ok(Some(format!("'{}' was added", rel.display()))),
+                    Some(then) if *then != now => {
+                        return Ok(Some(format!("'{}' was changed", rel.display())));
+                    }
+                    Some(_) => seen += 1,
+                }
+                if meta.is_dir() {
+                    stack.push(rel);
+                }
+            }
+        }
+        Ok((seen < self.entries.len()).then(|| "a file or folder was removed".to_string()))
+    }
+}
+
+/// Removes a leftover tree; on failure returns a note saying where it still is.
+fn remove_leftover(dir: &Path, what: &str) -> Option<String> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!(
+            "{what} at '{}' could not be deleted completely ({e}) and still takes space; delete it manually",
+            dir.display()
+        )),
+    }
+}
+
+/// Unique, time-ordered suffix for staging, backup, and restore folders.
+fn unique_suffix() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Creates a folder that must not exist yet. `create_dir` (not `create_dir_all`) refuses a
+/// leftover folder or a junction planted under the name.
+fn create_fresh_dir(dir: &Path) -> Result<()> {
+    fs::create_dir(dir).map_err(|e| {
+        DskError::Optimize(format!(
+            "could not create fresh staging directory '{}': {e}",
+            dir.display()
+        ))
+    })
+}
+
+/// Fails unless the drive hosting `dir` can take `bytes` plus the safety headroom.
+fn require_room_for(dir: &Path, bytes: u64) -> Result<()> {
+    let (root, free_bytes) = require_fixed_drive_and_free_bytes(dir)?;
+    let required = bytes.saturating_add(MIN_FREE_SPACE_HEADROOM);
+    if free_bytes < required {
+        return Err(DskError::Optimize(format!(
+            "insufficient free space on drive {root} (requires at least {required} bytes, available: {free_bytes} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 /// Computes the XXH3_64 digest and byte length of a file.
@@ -200,70 +300,74 @@ pub fn plan_folder_relocation(
     })
 }
 
-/// Recursively copies a directory tree into destination, verifying length and XXH3 hash
-/// for every single file.
+/// Recursively copies the contents of `src` into the existing folder `dst`, verifying length and
+/// XXH3 hash of every file and recording what was copied in `manifest`.
 fn copy_and_verify_tree(
     src: &Path,
     dst: &Path,
     cancel: &AtomicBool,
-    copied_bytes: &mut u64,
-    copied_files: &mut u64,
+    manifest: &mut TreeManifest,
 ) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        for entry in fs::read_dir(src.join(&rel_dir))? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DskError::Cancelled);
+            }
 
-    fs::create_dir_all(dst)?;
+            let entry = entry?;
+            let src_child = entry.path();
+            let rel = rel_dir.join(entry.file_name());
+            let dst_child = dst.join(&rel);
+            let meta = fs::symlink_metadata(&src_child)?;
+            let ft = meta.file_type();
 
-    for entry in fs::read_dir(src)? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DskError::Cancelled);
-        }
-
-        let entry = entry?;
-        let src_child = entry.path();
-        let dst_child = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_child)?;
-        let ft = meta.file_type();
-
-        if is_unsafe_relocation_entry(meta.file_attributes(), ft.is_symlink()) {
-            return Err(DskError::Optimize(format!(
-                "refusing to copy symlink, reparse point, or cloud placeholder: {}",
-                src_child.display()
-            )));
-        }
-
-        if ft.is_dir() {
-            copy_and_verify_tree(&src_child, &dst_child, cancel, copied_bytes, copied_files)?;
-        } else if ft.is_file() {
-            // Copy file content
-            fs::copy(&src_child, &dst_child)?;
-
-            // Verify byte length and XXH3_64 checksum
-            let (src_hash, src_len) = hash_file_xxh3(&src_child)?;
-            let (dst_hash, dst_len) = hash_file_xxh3(&dst_child)?;
-
-            if src_len != dst_len {
+            if is_unsafe_relocation_entry(meta.file_attributes(), ft.is_symlink()) {
                 return Err(DskError::Optimize(format!(
-                    "file length mismatch after copy: {} (expected {src_len}, got {dst_len})",
+                    "refusing to copy symlink, reparse point, or cloud placeholder: {}",
                     src_child.display()
                 )));
             }
 
-            if src_hash != dst_hash {
+            if ft.is_dir() {
+                fs::create_dir(&dst_child)?;
+                manifest.entries.insert(rel.clone(), None);
+                stack.push(rel);
+            } else if ft.is_file() {
+                // Stamped before the copy: a write at any later point shows up as a difference.
+                let stamp = FileStamp {
+                    len: meta.len(),
+                    modified: meta.last_write_time(),
+                };
+                fs::copy(&src_child, &dst_child)?;
+
+                // Verify byte length and XXH3_64 checksum
+                let (src_hash, src_len) = hash_file_xxh3(&src_child)?;
+                let (dst_hash, dst_len) = hash_file_xxh3(&dst_child)?;
+
+                if src_len != dst_len {
+                    return Err(DskError::Optimize(format!(
+                        "file length mismatch after copy: {} (expected {src_len}, got {dst_len})",
+                        src_child.display()
+                    )));
+                }
+
+                if src_hash != dst_hash {
+                    return Err(DskError::Optimize(format!(
+                        "XXH3 hash verification mismatch for file: {}",
+                        src_child.display()
+                    )));
+                }
+
+                manifest.entries.insert(rel, Some(stamp));
+                manifest.bytes += src_len;
+                manifest.files += 1;
+            } else {
                 return Err(DskError::Optimize(format!(
-                    "XXH3 hash verification mismatch for file: {}",
+                    "unsupported non-regular filesystem entry inside source folder: {}",
                     src_child.display()
                 )));
             }
-
-            *copied_bytes += src_len;
-            *copied_files += 1;
-        } else {
-            return Err(DskError::Optimize(format!(
-                "unsupported non-regular filesystem entry inside source folder: {}",
-                src_child.display()
-            )));
         }
     }
 
@@ -331,20 +435,10 @@ pub fn execute_folder_relocation(
 
     // 3. Enforce DRIVE_FIXED on both endpoints and fail closed on target volume capacity
     require_fixed_drive_and_free_bytes(source_dir)?;
-    let (target_root, free_bytes) = require_fixed_drive_and_free_bytes(target_parent_dir)?;
-    let required_space = plan.total_bytes.saturating_add(MIN_FREE_SPACE_HEADROOM);
-    if free_bytes < required_space {
-        return Err(DskError::Optimize(format!(
-            "insufficient free space on target drive {} (requires at least {} bytes, available: {} bytes)",
-            target_root, required_space, free_bytes
-        )));
-    }
+    require_room_for(target_parent_dir, plan.total_bytes)?;
 
     // Generate unique operation ID
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let now_nanos = unique_suffix();
     let op_id = format!("{:x}", now_nanos);
 
     let staging_dir = target_parent_dir.join(format!("{STAGING_PREFIX}{op_id}"));
@@ -356,26 +450,10 @@ pub fn execute_folder_relocation(
             source_dir.file_name().unwrap_or_default().to_string_lossy()
         ));
 
-    // 4. Copy to a freshly created staging directory with length + XXH3 verification. `create_dir`
-    //    (not `create_dir_all`) refuses a pre-existing folder or junction planted under the name.
-    fs::create_dir(&staging_dir).map_err(|e| {
-        DskError::Optimize(format!(
-            "could not create fresh staging directory '{}': {e}",
-            staging_dir.display()
-        ))
-    })?;
-    let mut copied_bytes = 0u64;
-    let mut copied_files = 0u64;
-
-    let copy_result = copy_and_verify_tree(
-        source_dir,
-        &staging_dir,
-        cancel,
-        &mut copied_bytes,
-        &mut copied_files,
-    );
-
-    if let Err(err) = copy_result {
+    // 4. Copy to a freshly created staging directory with length + XXH3 verification.
+    create_fresh_dir(&staging_dir)?;
+    let mut manifest = TreeManifest::default();
+    if let Err(err) = copy_and_verify_tree(source_dir, &staging_dir, cancel, &mut manifest) {
         // Clean up partial staging directory on failure or cancellation
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(err);
@@ -387,11 +465,23 @@ pub fn execute_folder_relocation(
         return Err(DskError::Io(e));
     }
 
-    // 6. Rename source directory to backup directory
+    // 6. Rename source directory to backup directory. Windows refuses this while a program has a
+    //    file inside open, so from here on nothing can still write to the original.
     if let Err(e) = fs::rename(source_dir, &backup_dir) {
         // Rollback target directory (the source was never moved).
         let _ = fs::remove_dir_all(&plan.target_path);
         return Err(DskError::Io(e));
+    }
+
+    //    A file saved while the copy was running exists only in the original: put it back.
+    let difference = manifest
+        .first_difference(&backup_dir)
+        .unwrap_or_else(|e| Some(format!("it could not be re-checked: {e}")));
+    if let Some(what) = difference {
+        let note = rollback_from_backup(source_dir, &backup_dir, &plan.target_path, false);
+        return Err(DskError::Optimize(format!(
+            "the folder changed while it was being copied ({what}); {note}. Close the programs using it and try again"
+        )));
     }
 
     // 7. Create directory junction at source_dir pointing to target_path
@@ -429,8 +519,8 @@ pub fn execute_folder_relocation(
         created_at_unix: (now_nanos / 1_000_000_000) as i64,
         source_path: source_dir.to_string_lossy().to_string(),
         target_path: plan.target_path.to_string_lossy().to_string(),
-        bytes_moved: copied_bytes,
-        file_count: copied_files,
+        bytes_moved: manifest.bytes,
+        file_count: manifest.files,
         status: "active".to_string(),
     };
 
@@ -442,16 +532,17 @@ pub fn execute_folder_relocation(
     }
 
     // 10. Verified and journaled: delete the backup copy.
-    let _ = fs::remove_dir_all(&backup_dir);
+    let warning = remove_leftover(&backup_dir, "the original copy");
 
     Ok(RelocationReport {
         relocation_id: op_id,
         source_path: source_dir.to_path_buf(),
         target_path: plan.target_path,
-        bytes_moved: copied_bytes,
-        file_count: copied_files,
+        bytes_moved: manifest.bytes,
+        file_count: manifest.files,
         elapsed_ms: start_time.elapsed().as_millis() as u64,
         dry_run: false,
+        warning,
     })
 }
 
@@ -495,52 +586,99 @@ pub fn undo_folder_relocation(
         )));
     }
 
-    // Stage copy back to a temp location next to source
-    let temp_restore_dir = source_path
-        .parent()
-        .unwrap_or_else(|| Path::new(r"C:\"))
-        .join(format!(".disksaver-restore-{relocation_id}"));
+    let locks = find_locking_processes(&target_path);
+    if !locks.is_empty() {
+        return Err(DskError::PreconditionFailed(format!(
+            "relocated folder is in use by: {}",
+            locks.join(", ")
+        )));
+    }
 
-    let mut copied_bytes = 0u64;
-    let mut copied_files = 0u64;
+    let source_parent = source_path.parent().unwrap_or_else(|| Path::new(r"C:\"));
+    let (total_bytes, _) = scan_folder_metrics(&target_path)?;
+    require_room_for(source_parent, total_bytes)?;
 
-    let copy_res = copy_and_verify_tree(
-        &target_path,
-        &temp_restore_dir,
-        cancel,
-        &mut copied_bytes,
-        &mut copied_files,
-    );
-
-    if let Err(e) = copy_res {
+    // Stage a verified copy next to the source.
+    let suffix = format!("{:x}", unique_suffix());
+    let temp_restore_dir = source_parent.join(format!("{RESTORE_PREFIX}{suffix}"));
+    create_fresh_dir(&temp_restore_dir)?;
+    let mut manifest = TreeManifest::default();
+    if let Err(e) = copy_and_verify_tree(&target_path, &temp_restore_dir, cancel, &mut manifest) {
         let _ = fs::remove_dir_all(&temp_restore_dir);
         return Err(e);
     }
 
-    // Remove the junction link only
-    remove_junction_link_only(&source_path)?;
-
-    // Rename restored directory into source_path; on failure, recreate the junction so data remains accessible
-    if let Err(e) = fs::rename(&temp_restore_dir, &source_path) {
-        let _ = create_mount_point_junction(&source_path, &target_path);
+    // Move the relocated folder out of the way: fails while any program has a file in it open, so
+    // nothing can change it afterwards. It is deleted only when everything else has succeeded.
+    let mut held_name = target_path.file_name().unwrap_or_default().to_os_string();
+    held_name.push(format!("-{BACKUP_PREFIX}{suffix}"));
+    let held_dir = target_path.with_file_name(held_name);
+    if let Err(e) = fs::rename(&target_path, &held_dir) {
         let _ = fs::remove_dir_all(&temp_restore_dir);
-        return Err(DskError::Io(e));
+        return Err(DskError::Optimize(format!(
+            "relocated folder '{}' is in use ({e}); close the programs using it and try again",
+            target_path.display()
+        )));
     }
 
-    // Delete target folder
-    let _ = fs::remove_dir_all(&target_path);
+    // Undoes the steps so far: the junction keeps pointing at the relocated folder.
+    let put_back = |reason: String| -> DskError {
+        let _ = fs::remove_dir_all(&temp_restore_dir);
+        if let Err(e) = fs::rename(&held_dir, &target_path) {
+            return DskError::Optimize(format!(
+                "{reason}; the data is preserved at '{}' but could not be renamed back ({e}): rename it to '{}' manually",
+                held_dir.display(),
+                target_path.display()
+            ));
+        }
+        if read_mount_point_target(&source_path).is_err()
+            && let Err(e) = create_mount_point_junction(&source_path, &target_path)
+        {
+            return DskError::Optimize(format!(
+                "{reason}; the data is intact at '{}' but the link at '{}' could not be recreated ({e})",
+                target_path.display(),
+                source_path.display()
+            ));
+        }
+        DskError::Optimize(format!("{reason}; nothing was changed"))
+    };
 
-    // Mark relocation restored in journal
-    journal.mark_relocation_restored(relocation_id)?;
+    let difference = manifest
+        .first_difference(&held_dir)
+        .unwrap_or_else(|e| Some(format!("it could not be re-checked: {e}")));
+    if let Some(what) = difference {
+        return Err(put_back(format!(
+            "the folder changed while it was being copied ({what})"
+        )));
+    }
+
+    if let Err(e) = remove_junction_link_only(&source_path) {
+        return Err(put_back(format!("could not remove the link ({e})")));
+    }
+    if let Err(e) = fs::rename(&temp_restore_dir, &source_path) {
+        return Err(put_back(format!(
+            "could not move the restored folder into place ({e})"
+        )));
+    }
+
+    // The folder is back. Delete the relocated copy only once the journal agrees.
+    let warning = match journal.mark_relocation_restored(relocation_id) {
+        Ok(()) => remove_leftover(&held_dir, "the relocated copy"),
+        Err(e) => Some(format!(
+            "the folder is restored, but the journal could not be updated ({e}); the relocated copy was kept at '{}'",
+            held_dir.display()
+        )),
+    };
 
     Ok(RelocationReport {
         relocation_id: relocation_id.to_string(),
         source_path,
         target_path,
-        bytes_moved: copied_bytes,
-        file_count: copied_files,
+        bytes_moved: manifest.bytes,
+        file_count: manifest.files,
         elapsed_ms: start_time.elapsed().as_millis() as u64,
         dry_run: false,
+        warning,
     })
 }
 
@@ -797,5 +935,113 @@ mod tests {
         let undo_err = undo_folder_relocation(&report.relocation_id, &mut journal, &cancel_false);
         assert!(matches!(undo_err, Err(DskError::Optimize(_))));
         let _ = remove_junction_link_only(&source);
+    }
+
+    fn write_tree(root: &Path) {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        fs::write(root.join("sub").join("b.txt"), b"beta").unwrap();
+    }
+
+    #[test]
+    fn manifest_reports_files_saved_added_or_removed_after_the_copy() {
+        let temp = tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let copy = |name: &str| {
+            let src = temp.path().join(name);
+            write_tree(&src);
+            let dst = temp.path().join(format!("{name}-copy"));
+            fs::create_dir(&dst).unwrap();
+            let mut m = TreeManifest::default();
+            copy_and_verify_tree(&src, &dst, &cancel, &mut m).unwrap();
+            assert_eq!((m.files, m.bytes), (2, 9));
+            assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"beta");
+            assert_eq!(m.first_difference(&src).unwrap(), None);
+            (src, m)
+        };
+
+        // Same length, different content and time: only the timestamp gives it away.
+        let (src, m) = copy("changed");
+        let f = fs::File::options()
+            .write(true)
+            .open(src.join("sub").join("b.txt"))
+            .unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(f);
+        let diff = m.first_difference(&src).unwrap().unwrap();
+        assert!(diff.contains("b.txt") && diff.contains("changed"), "{diff}");
+
+        let (src, m) = copy("added");
+        fs::write(src.join("sub").join("new.txt"), b"x").unwrap();
+        let diff = m.first_difference(&src).unwrap().unwrap();
+        assert!(diff.contains("new.txt") && diff.contains("added"), "{diff}");
+
+        let (src, m) = copy("removed");
+        fs::remove_file(src.join("a.txt")).unwrap();
+        let diff = m.first_difference(&src).unwrap().unwrap();
+        assert!(diff.contains("removed"), "{diff}");
+    }
+
+    #[test]
+    fn relocation_refuses_a_folder_with_an_open_file_and_leaves_it_untouched() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("in_use");
+        let dest = temp.path().join("dest");
+        write_tree(&source);
+        fs::create_dir(&dest).unwrap();
+        let mut journal = ActionJournal::open(&temp.path().join("journal.db")).unwrap();
+        let deny = DenyContext::default();
+        let cancel = AtomicBool::new(false);
+
+        let open = fs::File::open(source.join("sub").join("b.txt")).unwrap();
+        let res = execute_folder_relocation(&source, &dest, &deny, &mut journal, &cancel);
+        assert!(
+            matches!(res, Err(DskError::PreconditionFailed(_))),
+            "{res:?}"
+        );
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        drop(open);
+
+        let rep = execute_folder_relocation(&source, &dest, &deny, &mut journal, &cancel).unwrap();
+        assert_eq!(rep.warning, None);
+        let siblings = |p: &Path| {
+            let mut v: Vec<String> = fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            siblings(&dest),
+            ["in_use"],
+            "no staging or backup leftovers"
+        );
+
+        // Undo is refused while the relocated copy is open, and works afterwards.
+        let open = fs::File::open(rep.target_path.join("a.txt")).unwrap();
+        let undo = undo_folder_relocation(&rep.relocation_id, &mut journal, &cancel);
+        assert!(
+            matches!(undo, Err(DskError::PreconditionFailed(_))),
+            "{undo:?}"
+        );
+        assert_eq!(fs::read(source.join("a.txt")).unwrap(), b"alpha");
+        drop(open);
+
+        let undo = undo_folder_relocation(&rep.relocation_id, &mut journal, &cancel).unwrap();
+        assert_eq!(undo.warning, None);
+        assert_eq!(fs::read(source.join("a.txt")).unwrap(), b"alpha");
+        assert!(
+            read_mount_point_target(&source).is_err(),
+            "a real folder again"
+        );
+        assert_eq!(siblings(&dest).len(), 0);
+        assert!(
+            siblings(temp.path())
+                .iter()
+                .all(|n| !n.contains("disksaver")),
+            "no restore leftovers"
+        );
     }
 }

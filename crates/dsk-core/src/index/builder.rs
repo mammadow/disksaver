@@ -74,24 +74,25 @@ impl<'a> Iterator for ChildIter<'a> {
     }
 }
 
+/// Strips `prefix` from the start of `s`, ignoring ASCII case. Unlike slicing at a fixed byte
+/// offset this never splits a multi-byte character (`C:\əlnur` has one straddling byte 4).
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 fn split_path_segments(p: &Path) -> Vec<String> {
     let raw = p.to_string_lossy();
     if raw.is_empty() {
         return Vec::new();
     }
     let s = raw.replace('/', "\\");
-    let trimmed = if s.len() >= 8
-        && (s[..8].eq_ignore_ascii_case(r"\\?\UNC\") || s[..8].eq_ignore_ascii_case(r"\??\UNC\"))
-    {
-        &s[8..]
-    } else if s.len() >= 4
-        && (s[..4].eq_ignore_ascii_case(r"\\?\") || s[..4].eq_ignore_ascii_case(r"\??\"))
-    {
-        &s[4..]
-    } else {
-        &s[..]
-    };
-    trimmed
+    // Longest prefixes first: `\\?\UNC\` also starts with `\\?\`.
+    [r"\\?\UNC\", r"\??\UNC\", r"\\?\", r"\??\"]
+        .iter()
+        .find_map(|prefix| strip_prefix_ignore_case(&s, prefix))
+        .unwrap_or(&s)
         .split('\\')
         .filter(|seg| !seg.is_empty())
         .map(|seg| seg.to_string())
@@ -1328,5 +1329,29 @@ mod tests {
             Some(sub_file)
         );
         assert_eq!(sub_ix.find_by_path(Path::new(r"C:\")), None); // parent of subfolder root is not in index
+    }
+
+    #[test]
+    fn find_by_path_accepts_non_ascii_names_at_every_prefix_offset() {
+        let mut b = IndexBuilder::new(5, r"C:\", VolumeInfo::default());
+        b.push_batch(batch(&[
+            (10, 5, "əlnur", true, 0, 0),
+            (11, 10, "şəkil.jpg", false, 512, 0),
+            (12, 5, "日本", true, 0, 0),
+        ]));
+        let ix = b.finish();
+        let photo = ix.find_by_path(Path::new(r"C:\əlnur\şəkil.jpg"));
+        assert_eq!(
+            photo.map(|id| ix.name(id).to_string()).as_deref(),
+            Some("şəkil.jpg")
+        );
+        assert!(ix.find_by_path(Path::new(r"c:\日本")).is_some());
+        assert!(ix.find_by_path(Path::new(r"\\?\C:\əlnur")).is_some());
+
+        // Multi-byte characters straddling byte 4 and byte 8 must not split a char.
+        for lead in 0..12 {
+            let p = format!("{}ə", "a".repeat(lead));
+            assert_eq!(ix.find_by_path(Path::new(&p)), None);
+        }
     }
 }

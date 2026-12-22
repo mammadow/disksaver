@@ -295,9 +295,8 @@ pub fn render(
     if !state.videos.roots_initialized && !state.volumes.is_empty() {
         state.videos.roots_initialized = true;
         for v in &state.volumes {
-            let r = v.root.trim_start_matches(r"\\?\");
-            if r.len() >= 2 {
-                state.videos.roots.insert(format!("{}\\", &r[..2]));
+            if let Some(root) = dsk_core::volume_root_of(Path::new(&v.root)) {
+                state.videos.roots.insert(root);
             }
         }
     }
@@ -378,10 +377,7 @@ fn render_controls(
                     let drives: Vec<String> = state
                         .volumes
                         .iter()
-                        .filter_map(|v| {
-                            let r = v.root.trim_start_matches(r"\\?\");
-                            (r.len() >= 2).then(|| format!("{}\\", &r[..2]))
-                        })
+                        .filter_map(|v| dsk_core::volume_root_of(Path::new(&v.root)))
                         .collect();
                     for d in drives {
                         let mut on = st.roots.contains(&d);

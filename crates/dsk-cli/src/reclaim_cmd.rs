@@ -8,10 +8,9 @@ use std::sync::atomic::AtomicBool;
 use clap::Args;
 use dsk_core::clean::{CleanPlan, DenyContext, ExecuteOptions, RuleTier, execute_plan};
 use dsk_core::hunt::{
-    HuntContext, HuntFinding, HuntOptions, HuntReport, InstalledRoot, Verdict, add_to_ignore_list,
-    default_ignore_path, load_ignore_list,
+    HuntContext, HuntFinding, HuntOptions, HuntReport, Verdict, add_to_ignore_list,
+    default_ignore_path, installed_roots, load_ignore_list,
 };
-use dsk_core::index::Index;
 use dsk_core::ledger::assemble::{AssembleOptions, Assembled, assemble};
 use dsk_core::ledger::{ActionRef, Lane, Ledger};
 use dsk_core::optimize::OptimizerIntent;
@@ -55,8 +54,21 @@ pub fn parse_days(s: &str) -> Result<u32, String> {
         (t.as_str(), 1)
     };
     num.parse::<u32>()
-        .map(|n| n * mul)
-        .map_err(|_| format!("invalid age '{s}' (expected e.g. 90d)"))
+        .ok()
+        .and_then(|n| n.checked_mul(mul))
+        .ok_or_else(|| format!("invalid age '{s}' (expected e.g. 90d)"))
+}
+
+/// One entry of a JSON result list: the outcome, or the folder with the error.
+fn result_to_json<T: serde::Serialize>(
+    root: &impl serde::Serialize,
+    result: &dsk_core::Result<T>,
+) -> serde_json::Value {
+    let value = match result {
+        Ok(outcome) => serde_json::to_value(outcome).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    value.unwrap_or_else(|error| serde_json::json!({ "root": root, "error": error }))
 }
 
 /// `--pagefile` values: `auto`, `system`, `<MiB>`, or `<initial>-<max>` (MiB).
@@ -315,10 +327,7 @@ pub fn run_reclaim(args: ReclaimArgs) {
     if args.json {
         let sweeps: Vec<serde_json::Value> = sweep_results
             .iter()
-            .map(|(root, r)| match r {
-                Ok(o) => serde_json::to_value(o).unwrap(),
-                Err(e) => serde_json::json!({ "root": root, "error": e.to_string() }),
-            })
+            .map(|(root, r)| result_to_json(root, r))
             .collect();
         print_json(&serde_json::json!({
             "clean": clean.as_ref().ok(),
@@ -384,49 +393,6 @@ pub struct HuntArgs {
     pub use_helper: bool,
     #[arg(long)]
     pub json: bool,
-}
-
-/// Installed app and game folders for the hunt: skips drive roots, Program Files itself, and
-/// profile roots that some uninstall entries point at.
-pub fn installed_roots(index: &Index, assembled: Option<&Assembled>) -> Vec<InstalledRoot> {
-    let mut out = Vec::new();
-    let pf = dsk_core::win::volume::program_files_dir();
-    let pf86 = dsk_core::win::volume::program_files_x86_dir();
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    for app in dsk_core::win::prefetch::enumerate_installed_apps() {
-        let Some(loc) = app.install_location else {
-            continue;
-        };
-        let depth = loc.components().count();
-        if depth < 3
-            || dsk_core::clean::deny::normalize_win_path_str(&loc)
-                == dsk_core::clean::deny::normalize_win_path_str(&pf)
-            || dsk_core::clean::deny::normalize_win_path_str(&loc)
-                == dsk_core::clean::deny::normalize_win_path_str(&pf86)
-            || home.as_ref().is_some_and(|h| {
-                dsk_core::clean::deny::normalize_win_path_str(h)
-                    == dsk_core::clean::deny::normalize_win_path_str(&loc)
-            })
-            || index.find_by_path(&loc).is_none()
-        {
-            continue;
-        }
-        out.push(InstalledRoot {
-            path: loc,
-            name: app.name,
-            store: None,
-        });
-    }
-    if let Some(a) = assembled {
-        for g in &a.insights.gaming.games {
-            out.push(InstalledRoot {
-                path: g.install_path.clone(),
-                name: g.title.clone(),
-                store: Some(g.store.display_name().to_string()),
-            });
-        }
-    }
-    out
 }
 
 fn print_finding(f: &HuntFinding) {
@@ -542,7 +508,10 @@ pub fn run_hunt(args: HuntArgs) {
     });
     let mut ctx = HuntContext::new(DenyContext::default());
     ctx.ledger = assembled.as_ref().map(|a| &a.ledger);
-    ctx.installed = installed_roots(&report.index, assembled.as_ref());
+    ctx.installed = installed_roots(
+        &report.index,
+        assembled.as_ref().map(|a| &a.insights.gaming),
+    );
     ctx.ignore = load_ignore_list(&default_ignore_path());
     ctx.skipped_dirs = report.skipped;
     ctx.elevated = dsk_core::is_elevated();
@@ -654,10 +623,7 @@ pub fn run_sweep(args: SweepArgs) {
     if args.json {
         let out: Vec<serde_json::Value> = results
             .iter()
-            .map(|(root, r)| match r {
-                Ok(o) => serde_json::to_value(o).unwrap(),
-                Err(e) => serde_json::json!({ "root": root, "error": e.to_string() }),
-            })
+            .map(|(root, r)| result_to_json(root, r))
             .collect();
         print_json(&out);
     } else {
@@ -800,6 +766,7 @@ mod tests {
         assert_eq!(parse_days("90d").unwrap(), 90);
         assert_eq!(parse_days("2w").unwrap(), 14);
         assert!(parse_days("soon").is_err());
+        assert!(parse_days("4000000000w").is_err(), "too many days");
         assert_eq!(
             parse_pagefile_spec("auto", "C:").unwrap(),
             OptimizerIntent::SetPagefileAutomatic

@@ -564,7 +564,7 @@ fn file_in_use(path: &Path) -> bool {
 }
 
 /// Moves `src` into the holding folder, keeping its path below the drive root.
-fn hold_original(src: &Path, root: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn hold_original(src: &Path, root: Option<&Path>) -> Result<PathBuf> {
     let root = match root {
         Some(r) => r.to_path_buf(),
         None => holding_root_for(src)
@@ -600,6 +600,15 @@ fn dispose_original(
                 Err(e) => Err(e),
             }
         }
+    }
+}
+
+/// Moves a held original back to `path`. An original in the Recycle Bin stays there: the owner
+/// can restore it, and the finished new file is kept as well.
+pub(super) fn put_back(disposition: &OriginalDisposition, path: &Path) -> bool {
+    match disposition {
+        OriginalDisposition::Held(held) => !path.exists() && fs::rename(held, path).is_ok(),
+        _ => false,
     }
 }
 
@@ -982,6 +991,16 @@ pub fn compress_one(
                             Ok(()) => {
                                 out.output_path = Some(path.to_path_buf());
                                 out.finish(VideoJobStatus::Replaced, None, start)
+                            }
+                            Err(e) if put_back(&out.disposition, path) => {
+                                out.disposition = OriginalDisposition::Untouched;
+                                remove_quietly(&tmp);
+                                fail(
+                                    out,
+                                    format!(
+                                        "the new file could not take the original's name ({e}); the original is back in place"
+                                    ),
+                                )
                             }
                             Err(e) => {
                                 out.output_path = Some(tmp.clone());

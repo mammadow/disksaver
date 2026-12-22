@@ -7,14 +7,12 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE,
-    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
@@ -24,10 +22,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileStandardInfo,
     GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSEREPARSE,
@@ -40,10 +35,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 use windows_core::{AsImpl, implement};
 
-use crate::clean::DenyContext;
 use crate::clean::deny::{assert_not_denied, is_denied_for_owner_replacement};
+use crate::clean::{ActionJournal, DenyContext};
 use crate::error::{DskError, Result};
 use crate::win::cleaner::final_path_by_handle;
+use crate::win::util::{ComApartmentGuard, HandleGuard, path_to_wide_null};
 
 /// Outcome report returned after successfully moving an item to the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,18 +49,56 @@ pub struct RecycleOutcome {
     pub bytes_hint: u64,
 }
 
-/// RAII guard ensuring a Win32 HANDLE is closed when leaving scope.
-struct HandleGuard(HANDLE);
+/// A recycled item together with its audit record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournaledRecycle {
+    pub outcome: RecycleOutcome,
+    /// Journal run id; empty when the record could not be written.
+    pub run_id: String,
+    /// The item is in the Recycle Bin, but the journal could not be updated.
+    pub warning: Option<String>,
+}
 
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: self.0 is an active, open Win32 HANDLE uniquely owned by this guard.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
+/// [`move_to_recycle_bin`] plus a journal record. Once the item has moved the call succeeds: a
+/// journal problem becomes [`JournaledRecycle::warning`], never an error that would read as "the
+/// item is still there".
+pub fn recycle_and_journal(
+    path: &Path,
+    deny_ctx: &DenyContext,
+    journal_path: Option<&Path>,
+    volume_root: &str,
+) -> Result<JournaledRecycle> {
+    let outcome = move_to_recycle_bin(path, deny_ctx)?;
+    let default_path;
+    let journal_path = match journal_path {
+        Some(p) => p,
+        None => {
+            default_path = ActionJournal::default_path();
+            &default_path
         }
-    }
+    };
+    let recorded = ActionJournal::open(journal_path).and_then(|mut j| {
+        j.record_manual_recycle(
+            volume_root,
+            &outcome.canonical_path,
+            outcome.bytes_hint,
+            i64::try_from(outcome.bytes_hint).unwrap_or(i64::MAX),
+        )
+    });
+    let (run_id, warning) = match recorded {
+        Ok(id) => (id, None),
+        Err(e) => (
+            String::new(),
+            Some(format!(
+                "Moved to the Recycle Bin, but the journal could not be updated: {e}"
+            )),
+        ),
+    };
+    Ok(JournaledRecycle {
+        outcome,
+        run_id,
+        warning,
+    })
 }
 
 /// Returns `true` when the Shell is about to send the item to the Recycle Bin. Without
@@ -203,45 +237,6 @@ impl IFileOperationProgressSink_Impl for RecycleOnlySink_Impl {
     }
 }
 
-/// RAII guard managing a COM single-threaded apartment (STA).
-struct ComApartmentGuard {
-    need_uninit: bool,
-}
-
-impl ComApartmentGuard {
-    fn new() -> Result<Self> {
-        // SAFETY: CoInitializeEx is called with standard STA flags for Shell COM operations.
-        let hr = unsafe {
-            CoInitializeEx(
-                None,
-                COINIT(COINIT_APARTMENTTHREADED.0 | COINIT_DISABLE_OLE1DDE.0),
-            )
-        };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self { need_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already belongs to an MTA apartment. Must NOT call CoUninitialize() on drop.
-            Ok(Self { need_uninit: false })
-        } else {
-            Err(DskError::Win32 {
-                ctx: "CoInitializeEx",
-                code: hr.0 as u32,
-            })
-        }
-    }
-}
-
-impl Drop for ComApartmentGuard {
-    fn drop(&mut self) {
-        if self.need_uninit {
-            // SAFETY: CoUninitialize balances successful S_OK/S_FALSE CoInitializeEx.
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
 /// RAII guard ensuring an `ITEMIDLIST` allocated by `ILCreateFromPathW` is freed.
 struct PidlGuard(*mut ITEMIDLIST);
 
@@ -254,52 +249,6 @@ impl Drop for PidlGuard {
             }
         }
     }
-}
-
-/// Normalizes a filesystem path into an absolute, backslash-delimited, null-terminated
-/// UTF-16 wide string prefixed with `\\?\` (or `\\?\UNC\` for network shares).
-fn path_to_wide_null(p: &Path) -> Vec<u16> {
-    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
-
-    for c in &mut wide {
-        if *c == 0x002F {
-            *c = 0x005C;
-        }
-    }
-
-    let prefix_long = [0x005Cu16, 0x005C, 0x003F, 0x005C]; // \\?\
-    let prefix_unc = [
-        0x005Cu16, 0x005C, 0x003F, 0x005C, 0x0055, 0x004E, 0x0043, 0x005C,
-    ]; // \\?\UNC\
-
-    let mut out = if wide.starts_with(&prefix_unc) || wide.starts_with(&prefix_long) {
-        wide
-    } else if wide.starts_with(&[0x005Cu16, 0x005C]) {
-        let mut v = prefix_unc.to_vec();
-        v.extend_from_slice(&wide[2..]);
-        v
-    } else {
-        let mut v = prefix_long.to_vec();
-        v.extend_from_slice(&wide);
-        v
-    };
-
-    let is_drive_root = out.len() == 7
-        && out.starts_with(&prefix_long)
-        && (out[4] as u8).is_ascii_alphabetic()
-        && out[5] == b':' as u16
-        && out[6] == 0x005C;
-    if !is_drive_root {
-        while out.len() > 1 && out.last() == Some(&0x005C) {
-            out.pop();
-        }
-    }
-
-    if out.last() != Some(&0) {
-        out.push(0);
-    }
-    out
 }
 
 /// Converts a canonical path into a Shell-compatible wide string, stripping `\\?\`

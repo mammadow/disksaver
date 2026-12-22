@@ -131,49 +131,47 @@ fn newest_in(index: &Index, node: NodeId) -> u32 {
 /// Appends post-order items for the whole subtree at `node` (`rel` is its path under the root).
 /// Cloud/offline/metafile nodes are left alone, so their parents are kept too.
 fn push_subtree_items(index: &Index, node: NodeId, rel: &str, out: &mut Vec<PlannedItem>) -> u64 {
+    let mut bytes = 0u64;
+    push_subtree(index, node, rel, out, &mut bytes);
+    bytes
+}
+
+/// Returns whether everything at and below `node` was planned. A folder that keeps something
+/// (at any depth) is not planned itself, since it cannot be removed.
+fn push_subtree(
+    index: &Index,
+    node: NodeId,
+    rel: &str,
+    out: &mut Vec<PlannedItem>,
+    bytes: &mut u64,
+) -> bool {
     let flags = index.flags(node);
     if flags.intersects(NodeFlags::CLOUD | NodeFlags::OFFLINE | NodeFlags::METAFILE) {
-        return 0;
+        return false;
     }
-    let mut bytes = 0u64;
-    if is_dir(index, node) {
-        let before = out.len();
+    let is_dir = is_dir(index, node);
+    let mut own_bytes = 0;
+    if is_dir {
         let mut complete = true;
         for c in index.children(node) {
-            let cf = index.flags(c);
-            if cf.intersects(NodeFlags::CLOUD | NodeFlags::OFFLINE | NodeFlags::METAFILE) {
-                complete = false;
-                continue;
-            }
             let child_rel = format!("{rel}\\{}", index.name(c));
-            bytes = bytes.saturating_add(push_subtree_items(index, c, &child_rel, out));
+            complete &= push_subtree(index, c, &child_rel, out, bytes);
         }
-        let _ = before;
-        if complete {
-            out.push(PlannedItem {
-                rel_path: rel.to_string(),
-                expected_file_id: index.file_id(node),
-                bytes: 0,
-                is_dir: true,
-                mtime_min: index.mtime_min(node),
-            });
+        if !complete {
+            return false;
         }
-    } else {
-        let b = if flags.contains(NodeFlags::DUP_LINK) {
-            0
-        } else {
-            index.allocated(node)
-        };
-        bytes = b;
-        out.push(PlannedItem {
-            rel_path: rel.to_string(),
-            expected_file_id: index.file_id(node),
-            bytes: b,
-            is_dir: false,
-            mtime_min: index.mtime_min(node),
-        });
+    } else if !flags.contains(NodeFlags::DUP_LINK) {
+        own_bytes = index.allocated(node);
+        *bytes = bytes.saturating_add(own_bytes);
     }
-    bytes
+    out.push(PlannedItem {
+        rel_path: rel.to_string(),
+        expected_file_id: index.file_id(node),
+        bytes: own_bytes,
+        is_dir,
+        mtime_min: index.mtime_min(node),
+    });
+    true
 }
 
 /// Splits `name-<16 hex>[.ext...]` into `(name, hash)`.
@@ -522,7 +520,7 @@ pub fn execute_sweep(
     cancel: &AtomicBool,
 ) -> Result<SweepOutcome> {
     if !dry_run {
-        let running = running_processes().unwrap_or_default();
+        let running = running_processes()?;
         let blockers: Vec<&str> = candidate
             .kind
             .blocking_processes()

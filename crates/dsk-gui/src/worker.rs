@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dsk_core::clean::{RelocationRecord, RuleTier};
@@ -14,12 +15,13 @@ use dsk_core::insights::{
     FullInsightsReport, InsightsOptions, default_hash_cache_path, find_duplicates,
     recycle_orphan_folder, remediate_duplicate_group, run_all_insights,
 };
+use dsk_core::optimize::vhdx::{VhdxCompactOptions, compact_vhdx_with, trimmable_distro};
 use dsk_core::optimize::{
     CloudDehydrateCandidate, OptimizerIntent, SystemTunablesStatus, VhdxCandidate, WofAlgorithm,
-    WofSamplePreview, compact_vhdx, compress_folder_wof, dehydrate_cloud_file,
-    discover_vhdx_candidates, execute_folder_relocation, find_hydrated_cloud_candidates,
-    probe_sys_tunables, query_compact_os_state, run_optimizer_intent,
-    sample_folder_compressibility, undo_folder_relocation,
+    WofSamplePreview, compress_folder_wof, dehydrate_cloud_file, discover_vhdx_candidates,
+    execute_folder_relocation, find_hydrated_cloud_candidates, probe_sys_tunables,
+    query_compact_os_state, run_optimizer_intent, sample_folder_compressibility,
+    undo_folder_relocation,
 };
 use dsk_core::video::{
     BatchReport, CompressOptions, DiscoverOptions, HeldOriginal, PurgeReport, SampleResult,
@@ -31,7 +33,7 @@ use dsk_core::{
     Progress, RecycleOutcome, ScanMethod, ScanOptions, ScanReport, SystemPreconditions,
     build_plan_from_index, builtin_rules, connect_or_launch_helper, enrich_os_handler_estimates,
     execute_plan, helper_build_plan, helper_execute_plan_rules, helper_run_optimizer,
-    helper_scan_volume, list_volumes, move_to_recycle_bin, probe_locked_roots, probe_preconditions,
+    helper_scan_volume, list_volumes, probe_locked_roots, probe_preconditions, recycle_and_journal,
     scan_volume, volume_root_of,
 };
 use rustc_hash::FxHashMap;
@@ -258,45 +260,6 @@ impl WorkerJob {
     }
 }
 
-/// Installed app and game folders for the hunt (same filter as the CLI).
-fn hunt_installed_roots(
-    index: &dsk_core::Index,
-    assembled: &dsk_core::ledger::assemble::Assembled,
-) -> Vec<dsk_core::hunt::InstalledRoot> {
-    let norm = dsk_core::clean::deny::normalize_win_path_str;
-    let pf = norm(&dsk_core::win::volume::program_files_dir());
-    let pf86 = norm(&dsk_core::win::volume::program_files_x86_dir());
-    let home = std::env::var_os("USERPROFILE").map(|h| norm(std::path::Path::new(&h)));
-    let mut out = Vec::new();
-    for app in dsk_core::win::prefetch::enumerate_installed_apps() {
-        let Some(loc) = app.install_location else {
-            continue;
-        };
-        let n = norm(&loc);
-        if loc.components().count() < 3
-            || n == pf
-            || n == pf86
-            || home.as_deref() == Some(n.as_str())
-            || index.find_by_path(&loc).is_none()
-        {
-            continue;
-        }
-        out.push(dsk_core::hunt::InstalledRoot {
-            path: loc,
-            name: app.name,
-            store: None,
-        });
-    }
-    for g in &assembled.insights.gaming.games {
-        out.push(dsk_core::hunt::InstalledRoot {
-            path: g.install_path.clone(),
-            name: g.title.clone(),
-            store: Some(g.store.display_name().to_string()),
-        });
-    }
-    out
-}
-
 /// Video compressor progress (P9.11).
 #[derive(Clone, Debug, PartialEq)]
 pub enum VideosProgress {
@@ -373,6 +336,8 @@ pub enum WorkerEvent {
         path: PathBuf,
         freed_bytes: u64,
         dry_run: bool,
+        /// The item was recycled, but the journal could not be updated.
+        warning: Option<String>,
     },
     VideoEngineProbed(Option<Arc<VideoEngine>>),
     VideosProgress(VideosProgress),
@@ -509,10 +474,25 @@ impl WorkerHandle {
         let handle = std::thread::Builder::new()
             .name(format!("dsk-worker-{lane:?}-{job_id}"))
             .spawn(move || {
-                run_job(job_id, lane, job, cancel, tx);
+                report_panics(job_id, lane, &tx, || {
+                    run_job(job_id, lane, job, cancel, tx.clone());
+                });
             });
 
-        self.lanes[lane_idx].active_thread = handle.ok();
+        self.lanes[lane_idx].active_thread = match handle {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                let _ = self.tx_msg.send(WorkerMessage {
+                    job_id,
+                    lane,
+                    event: WorkerEvent::JobError {
+                        lane,
+                        message: format!("could not start a background thread: {e}"),
+                    },
+                });
+                None
+            }
+        };
         job_id
     }
 
@@ -549,10 +529,45 @@ impl WorkerHandle {
     }
 }
 
+/// How long closing the window waits for a cancelled job that changes files.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 impl Drop for WorkerHandle {
+    /// Cancels everything, then gives jobs that change files a moment to stop cleanly: undo a
+    /// half-finished move, or end `ffmpeg`, which would otherwise keep encoding on its own.
     fn drop(&mut self) {
         self.cancel_all();
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        for lane in [JobLane::Heavy, JobLane::Videos] {
+            if let Some(thread) = &self.lanes[lane as usize].active_thread {
+                while !thread.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
+}
+
+/// Runs `work` and turns a panic into a [`WorkerEvent::JobError`]. Without it the lane would look
+/// busy forever.
+fn report_panics(job_id: u64, lane: JobLane, tx: &Sender<WorkerMessage>, work: impl FnOnce()) {
+    // The job owns its inputs and only talks through the channel, so no broken state survives.
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) else {
+        return;
+    };
+    let reason = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_string());
+    let _ = tx.send(WorkerMessage {
+        job_id,
+        lane,
+        event: WorkerEvent::JobError {
+            lane,
+            message: format!("internal error, the task was stopped: {reason}"),
+        },
+    });
 }
 
 fn extract_volume_root(path: &Path, default_root: &str) -> String {
@@ -1014,46 +1029,17 @@ fn run_job(
             journal_path,
         } => {
             let deny_ctx = DenyContext::default();
-            match move_to_recycle_bin(&path, &deny_ctx) {
-                Ok(outcome) => {
-                    let vol_root = extract_volume_root(&path, &index.index.volume().root);
-                    let actual_journal_path =
-                        journal_path.unwrap_or_else(ActionJournal::default_path);
-
-                    let (run_id, journal_warning) = match ActionJournal::open(&actual_journal_path)
-                    {
-                        Ok(mut journal) => {
-                            match journal.record_manual_recycle(
-                                &vol_root,
-                                &outcome.canonical_path,
-                                outcome.bytes_hint,
-                                outcome.bytes_hint as i64,
-                            ) {
-                                Ok(rid) => (rid, None),
-                                Err(e) => (
-                                    String::new(),
-                                    Some(format!(
-                                        "Recycled successfully, but failed to record journal: {e}"
-                                    )),
-                                ),
-                            }
-                        }
-                        Err(e) => (
-                            String::new(),
-                            Some(format!(
-                                "Recycled successfully, but failed to open journal: {e}"
-                            )),
-                        ),
-                    };
-
+            let vol_root = extract_volume_root(&path, &index.index.volume().root);
+            match recycle_and_journal(&path, &deny_ctx, journal_path.as_deref(), &vol_root) {
+                Ok(done) => {
                     let _ = tx.send(WorkerMessage {
                         job_id,
                         lane,
                         event: WorkerEvent::RecycleFinished {
                             node_id,
-                            outcome,
-                            run_id,
-                            journal_warning,
+                            outcome: done.outcome,
+                            run_id: done.run_id,
+                            journal_warning: done.warning,
                         },
                     });
                 }
@@ -1143,9 +1129,8 @@ fn run_job(
         } => {
             let actual_db_path = db_path.unwrap_or_else(GrowthDb::default_path);
             let vol_key = GrowthDb::normalize_volume_key(&volume_root);
-            let now = GrowthDb::now_unix();
             match GrowthDb::open_existing(&actual_db_path) {
-                Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, now, 15) {
+                Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, 15) {
                     Ok(rep) => {
                         let _ = tx.send(WorkerMessage {
                             job_id,
@@ -1289,11 +1274,28 @@ fn run_job(
             path,
             distro,
             dry_run,
-        } => match compact_vhdx(&path, distro.as_deref(), dry_run) {
+        } => match compact_vhdx_with(
+            &path,
+            &VhdxCompactOptions {
+                sparse_distro: distro,
+                trim_distro: trimmable_distro(&path),
+            },
+            dry_run,
+        ) {
             Ok(rep) => {
                 let msg = format!(
-                    "VHDX compact completed: freed {} bytes (dry_run: {})",
-                    rep.freed_bytes, rep.dry_run
+                    "{}: {} freed{}.",
+                    if rep.dry_run {
+                        "Virtual disk checked (simulation)"
+                    } else {
+                        "Virtual disk compacted"
+                    },
+                    crate::theme::fmt_bytes(rep.freed_bytes),
+                    if rep.trimmed == Some(false) {
+                        "; trimming inside Linux failed, so more may be reclaimable"
+                    } else {
+                        ""
+                    }
                 );
                 let _ = tx.send(WorkerMessage {
                     job_id,
@@ -1323,10 +1325,14 @@ fn run_job(
         } => match compress_folder_wof(&folder, algo, dry_run, &cancel) {
             Ok(rep) => {
                 let msg = format!(
-                    "WOF compression completed on {}: freed {} bytes (dry_run: {})",
+                    "{} {}: {} freed.",
+                    if rep.dry_run {
+                        "Compression simulated for"
+                    } else {
+                        "Compressed"
+                    },
                     folder.display(),
-                    rep.freed_bytes,
-                    rep.dry_run
+                    crate::theme::fmt_bytes(rep.freed_bytes)
                 );
                 let _ = tx.send(WorkerMessage {
                     job_id,
@@ -1433,18 +1439,21 @@ fn run_job(
 
             match res {
                 Ok(rep) => {
-                    let msg = format!(
-                        "Folder relocation complete: moved {} files ({} bytes) to {}",
+                    let mut msg = format!(
+                        "Moved {} files ({}) to {}.",
                         rep.file_count,
-                        rep.bytes_moved,
+                        crate::theme::fmt_bytes(rep.bytes_moved),
                         rep.target_path.display()
                     );
+                    if let Some(w) = &rep.warning {
+                        msg.push_str(&format!(" Note: {w}."));
+                    }
                     let _ = tx.send(WorkerMessage {
                         job_id,
                         lane,
                         event: WorkerEvent::OptimizerFinished {
                             message: msg,
-                            warning: false,
+                            warning: rep.warning.is_some(),
                         },
                     });
                 }
@@ -1471,17 +1480,20 @@ fn run_job(
 
             match res {
                 Ok(rep) => {
-                    let msg = format!(
-                        "Relocation {id} successfully restored: {} files returned to {}",
+                    let mut msg = format!(
+                        "Restored {} files to {}.",
                         rep.file_count,
                         rep.source_path.display()
                     );
+                    if let Some(w) = &rep.warning {
+                        msg.push_str(&format!(" Note: {w}."));
+                    }
                     let _ = tx.send(WorkerMessage {
                         job_id,
                         lane,
                         event: WorkerEvent::OptimizerFinished {
                             message: msg,
-                            warning: false,
+                            warning: rep.warning.is_some(),
                         },
                     });
                 }
@@ -1733,7 +1745,8 @@ fn run_job(
                     let mut ctx =
                         dsk_core::hunt::HuntContext::new(dsk_core::clean::DenyContext::default());
                     ctx.ledger = Some(&assembled.ledger);
-                    ctx.installed = hunt_installed_roots(index, &assembled);
+                    ctx.installed =
+                        dsk_core::hunt::installed_roots(index, Some(&assembled.insights.gaming));
                     ctx.ignore =
                         dsk_core::hunt::load_ignore_list(&dsk_core::hunt::default_ignore_path());
                     ctx.skipped_dirs = scan_report.skipped;
@@ -1882,37 +1895,23 @@ fn run_job(
                     &volume_root,
                     &deny_ctx,
                 )
+                .map(|done| (done.outcome.bytes_hint, done.warning))
             } else if dry_run {
-                Ok(dsk_core::RecycleOutcome {
-                    path: path.to_string_lossy().into_owned(),
-                    canonical_path: path.to_string_lossy().into_owned(),
-                    bytes_hint: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                })
+                Ok((std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), None))
             } else {
-                dsk_core::move_to_recycle_bin(&path, &deny_ctx).and_then(|outcome| {
-                    let mut journal = ActionJournal::open(
-                        journal_path
-                            .as_deref()
-                            .unwrap_or(&ActionJournal::default_path()),
-                    )?;
-                    let _ = journal.record_manual_recycle(
-                        &volume_root,
-                        &outcome.canonical_path,
-                        outcome.bytes_hint,
-                        outcome.bytes_hint.min(i64::MAX as u64) as i64,
-                    )?;
-                    Ok(outcome)
-                })
+                recycle_and_journal(&path, &deny_ctx, journal_path.as_deref(), &volume_root)
+                    .map(|done| (done.outcome.bytes_hint, done.warning))
             };
             match res {
-                Ok(outcome) => {
+                Ok((freed_bytes, warning)) => {
                     let _ = tx.send(WorkerMessage {
                         job_id,
                         lane,
                         event: WorkerEvent::InsightRecycleFinished {
                             path,
-                            freed_bytes: outcome.bytes_hint,
+                            freed_bytes,
                             dry_run,
+                            warning,
                         },
                     });
                 }
@@ -1934,7 +1933,23 @@ fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn a_panicking_job_reports_an_error() {
+        let (tx, rx) = unbounded();
+        report_panics(7, JobLane::Heavy, &tx, || panic!("bad {}", "index"));
+        let msg = rx.try_recv().expect("an event");
+        assert_eq!(msg.job_id, 7);
+        match msg.event {
+            WorkerEvent::JobError {
+                lane: JobLane::Heavy,
+                message,
+            } => assert!(message.contains("bad index"), "{message}"),
+            other => panic!("unexpected event {other:?}"),
+        }
+        report_panics(8, JobLane::Heavy, &tx, || {});
+        assert!(rx.try_recv().is_err(), "a normal finish adds no event");
+    }
 
     #[test]
     fn worker_handle_lifecycle_and_stale_event_discard() {

@@ -9,9 +9,7 @@ use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, CreateHardLinkW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
@@ -19,16 +17,17 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
     GetFileSizeEx, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SetFileAttributesW,
+    SetFileInformationByHandle,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
+use crate::win::util::{HandleGuard, RegKeyGuard, path_to_wide_null, to_wide};
 use crate::win::volume::{path_volume_mount_root, volume_info};
 use crate::win::wof::allocated_file_size;
 
@@ -36,36 +35,6 @@ const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 static TEMP_CLONE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: HandleGuard uniquely owns an open Win32 HANDLE until released.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: RegKeyGuard owns an open HKEY from RegOpenKeyExW.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
 
 fn has_blocked_read_attrs(attrs: u32) -> bool {
     let blocked = FILE_ATTRIBUTE_DIRECTORY.0
@@ -116,7 +85,7 @@ fn query_handle_file_id_128(handle: HANDLE) -> Result<u128> {
 /// (`CLOUD`, `OFFLINE`, `REPARSE_POINT`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`) and rejecting
 /// directory/reparse swap TOCTOU before returning the `std::fs::File`.
 pub fn open_cloud_safe_read(path: &Path) -> Result<File> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
 
     // 1. Probe attributes WITHOUT requesting read access (cannot trigger cloud recall on open).
     // SAFETY: wide is null-terminated; FILE_FLAG_OPEN_REPARSE_POINT inspects links directly.
@@ -298,7 +267,8 @@ pub fn file_stamp(path: &Path) -> Result<FileStamp> {
     })
 }
 
-fn ensure_unchanged(path: &Path, expected: Option<FileStamp>) -> Result<()> {
+/// Fails when `path` no longer matches the stamp taken before its content was verified.
+pub(crate) fn ensure_unchanged(path: &Path, expected: Option<FileStamp>) -> Result<()> {
     if let Some(exp) = expected
         && file_stamp(path)? != exp
     {
@@ -308,6 +278,84 @@ fn ensure_unchanged(path: &Path, expected: Option<FileStamp>) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Atomically renames `temp` over `dest` (same volume). A read-only `dest` would block the
+/// rename: the attribute is cleared first and put back if the rename fails.
+fn swap_into_place(temp: &Path, dest: &Path, ctx: &'static str) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let temp_w = path_to_wide_null(temp);
+    let dest_w = path_to_wide_null(dest);
+    let mut restore_attrs = None;
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+            // SAFETY: `dest_w` is null-terminated; only the read-only bit is cleared.
+            let cleared = unsafe {
+                SetFileAttributesW(
+                    PCWSTR(dest_w.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0),
+                )
+            };
+            if cleared.is_ok() {
+                restore_attrs = Some(attrs);
+            }
+        }
+    }
+
+    // SAFETY: both strings are null-terminated paths on the same volume.
+    let moved = unsafe {
+        MoveFileExW(
+            PCWSTR(temp_w.as_ptr()),
+            PCWSTR(dest_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    moved.map_err(|e| {
+        if let Some(attrs) = restore_attrs {
+            // SAFETY: Restoring the original attributes after a failed swap.
+            let _ = unsafe {
+                SetFileAttributesW(PCWSTR(dest_w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs))
+            };
+        }
+        DskError::Win32 {
+            ctx,
+            code: (e.code().0 as u32) & 0xFFFF,
+        }
+    })
+}
+
+/// Copies timestamps and the read-only/hidden/system/archive attributes of `info` onto an open
+/// file, so a replacement keeps the identity users and backup tools see. Best effort.
+fn apply_basic_info(handle: HANDLE, info: &FILE_BASIC_INFO) -> bool {
+    const KEPT_ATTRS: u32 = 0x1 | 0x2 | 0x4 | 0x20; // READONLY | HIDDEN | SYSTEM | ARCHIVE
+    const ATTRIBUTE_NORMAL: u32 = 0x80;
+    let kept = info.FileAttributes & KEPT_ATTRS;
+    let basic = FILE_BASIC_INFO {
+        FileAttributes: if kept == 0 { ATTRIBUTE_NORMAL } else { kept },
+        ..*info
+    };
+    // SAFETY: handle is open for writing; `basic` is a live FILE_BASIC_INFO of the given size.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            &basic as *const _ as *const c_void,
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+/// Splits a clone of `total` bytes (a multiple of the cluster size) into `(offset, length)`
+/// requests: one FSCTL_DUPLICATE_EXTENTS_TO_FILE call must stay below 4 GiB.
+fn extent_chunks(total: u64) -> impl Iterator<Item = (u64, u64)> {
+    // A multiple of every ReFS cluster size (4 KiB and 64 KiB).
+    const MAX_CHUNK: u64 = 1 << 30;
+    (0..total.div_ceil(MAX_CHUNK)).map(move |i| {
+        let offset = i * MAX_CHUNK;
+        (offset, (total - offset).min(MAX_CHUNK))
+    })
 }
 
 /// Replaces `duplicate` atomically with an NTFS hard link to `canonical` and sets
@@ -332,8 +380,8 @@ pub fn replace_with_readonly_hardlink(
     let temp_link = unique_sibling_temp_path(duplicate, "dskhl")?;
     let mut temp_guard = TempPathCleanup(Some(temp_link.clone()));
 
-    let tmp_w = to_wide(&temp_link.to_string_lossy());
-    let canon_w = to_wide(&canonical.to_string_lossy());
+    let tmp_w = path_to_wide_null(&temp_link);
+    let canon_w = path_to_wide_null(canonical);
     // SAFETY: Creating sibling hard link referencing canonical before atomic MoveFileExW swap.
     unsafe { CreateHardLinkW(PCWSTR(tmp_w.as_ptr()), PCWSTR(canon_w.as_ptr()), None) }.map_err(
         |e| DskError::Win32 {
@@ -342,57 +390,18 @@ pub fn replace_with_readonly_hardlink(
         },
     )?;
 
-    let dup_w = to_wide(&duplicate.to_string_lossy());
-
     // Last-moment check: a write after hashing must not be thrown away by the swap.
     ensure_unchanged(duplicate, expected.map(|e| e.0))?;
     ensure_unchanged(canonical, expected.map(|e| e.1))?;
 
-    // Ensure existing destination doesn't block MoveFileExW(MOVEFILE_REPLACE_EXISTING) if marked readonly.
-    let mut restore_attrs = None;
-    if let Ok(meta) = std::fs::symlink_metadata(duplicate) {
-        use std::os::windows::fs::MetadataExt;
-        let attrs = meta.file_attributes();
-        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            // SAFETY: Clearing readonly only on confirmed duplicate prior to immediate atomic replacement.
-            let cleared = unsafe {
-                SetFileAttributesW(
-                    PCWSTR(dup_w.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0),
-                )
-            };
-            if cleared.is_ok() {
-                restore_attrs = Some(attrs);
-            }
-        }
-    }
-
-    // SAFETY: Both tmp_w and dup_w reside on the same volume; MOVEFILE_REPLACE_EXISTING atomically swaps.
-    let moved = unsafe {
-        MoveFileExW(
-            PCWSTR(tmp_w.as_ptr()),
-            PCWSTR(dup_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING,
-        )
-    };
-    if let Err(e) = moved {
-        if let Some(attrs) = restore_attrs {
-            // SAFETY: Restoring the duplicate's original attributes after a failed swap.
-            let _ = unsafe {
-                SetFileAttributesW(PCWSTR(dup_w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs))
-            };
-        }
-        return Err(DskError::Win32 {
-            ctx: "MoveFileExW(replace_hardlink)",
-            code: (e.code().0 as u32) & 0xFFFF,
-        });
-    }
+    swap_into_place(&temp_link, duplicate, "MoveFileExW(replace_hardlink)")?;
     temp_guard.0 = None;
 
     // Mark resulting hardlink read-only so shared extents are protected against accidental writes.
     if let Ok(meta) = std::fs::symlink_metadata(duplicate) {
         use std::os::windows::fs::MetadataExt;
         let attrs = meta.file_attributes() | FILE_ATTRIBUTE_READONLY.0;
+        let dup_w = path_to_wide_null(duplicate);
         // SAFETY: Setting FILE_ATTRIBUTE_READONLY on replaced hardlink path.
         let _ =
             unsafe { SetFileAttributesW(PCWSTR(dup_w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) };
@@ -439,10 +448,15 @@ pub fn clone_file_extents_refs(
     }
 
     let src_file = open_cloud_safe_read(source)?;
+    let target_info = {
+        use std::os::windows::io::AsRawHandle;
+        let f = open_cloud_safe_read(target)?;
+        query_handle_basic_info(HANDLE(f.as_raw_handle()))?
+    };
     let before_alloc = allocated_file_size(target).unwrap_or(file_len);
     let temp_clone = unique_sibling_temp_path(target, "dskref")?;
     let mut temp_guard = TempPathCleanup(Some(temp_clone.clone()));
-    let temp_w = to_wide(&temp_clone.to_string_lossy());
+    let temp_w = path_to_wide_null(&temp_clone);
 
     // SAFETY: Creating unique sibling staging file on same ReFS volume for atomic block-clone swap.
     let dst_handle = unsafe {
@@ -483,13 +497,6 @@ pub fn clone_file_extents_refs(
 
     {
         use std::os::windows::io::AsRawHandle;
-        let dup_data = DUPLICATE_EXTENTS_DATA {
-            FileHandle: HANDLE(src_file.as_raw_handle()),
-            SourceFileOffset: 0,
-            TargetFileOffset: 0,
-            ByteCount: aligned_len as i64,
-        };
-        let mut bytes_returned = 0u32;
         // Size the staging file to the logical length first (FSCTL_DUPLICATE_EXTENTS_TO_FILE
         // requires the target range to exist).
         let eof_info = windows::Win32::Storage::FileSystem::FILE_END_OF_FILE_INFO {
@@ -497,7 +504,7 @@ pub fn clone_file_extents_refs(
         };
         // SAFETY: Setting EOF length on open staging file handle before FSCTL_DUPLICATE_EXTENTS_TO_FILE.
         unsafe {
-            windows::Win32::Storage::FileSystem::SetFileInformationByHandle(
+            SetFileInformationByHandle(
                 dst_handle,
                 windows::Win32::Storage::FileSystem::FileEndOfFileInfo,
                 &eof_info as *const _ as *const c_void,
@@ -509,42 +516,40 @@ pub fn clone_file_extents_refs(
             code: (e.code().0 as u32) & 0xFFFF,
         })?;
 
-        // SAFETY: Both handles live on the same ReFS volume and buffer sizes are exact struct size.
-        unsafe {
-            DeviceIoControl(
-                dst_handle,
-                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                Some(&dup_data as *const _ as *const c_void),
-                size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
-                None,
-                0,
-                Some(&mut bytes_returned),
-                None,
-            )
+        for (offset, len) in extent_chunks(aligned_len) {
+            let dup_data = DUPLICATE_EXTENTS_DATA {
+                FileHandle: HANDLE(src_file.as_raw_handle()),
+                SourceFileOffset: offset as i64,
+                TargetFileOffset: offset as i64,
+                ByteCount: len as i64,
+            };
+            let mut bytes_returned = 0u32;
+            // SAFETY: Both handles live on the same ReFS volume and buffer sizes are exact struct size.
+            unsafe {
+                DeviceIoControl(
+                    dst_handle,
+                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    Some(&dup_data as *const _ as *const c_void),
+                    size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                    None,
+                    0,
+                    Some(&mut bytes_returned),
+                    None,
+                )
+            }
+            .map_err(|e| {
+                DskError::Unsupported(format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {e}"))
+            })?;
         }
-        .map_err(|e| {
-            DskError::Unsupported(format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {e}"))
-        })?;
     }
+    let _ = apply_basic_info(dst_handle, &target_info);
     drop(_dst_guard);
 
     // Last-moment check: never discard a write that landed after verification.
     ensure_unchanged(target, expected.map(|e| e.0))?;
     ensure_unchanged(source, expected.map(|e| e.1))?;
 
-    let target_w = to_wide(&target.to_string_lossy());
-    // SAFETY: Swapping cloned ReFS staging file over original target atomically.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(temp_w.as_ptr()),
-            PCWSTR(target_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING,
-        )
-    }
-    .map_err(|e| DskError::Win32 {
-        ctx: "MoveFileExW(replace_reflink)",
-        code: (e.code().0 as u32) & 0xFFFF,
-    })?;
+    swap_into_place(&temp_clone, target, "MoveFileExW(replace_reflink)")?;
     temp_guard.0 = None;
 
     Ok(before_alloc)
@@ -587,7 +592,7 @@ mod tests {
         // Regular file flagged FILE_ATTRIBUTE_OFFLINE is rejected without reading content
         let offline = dir.path().join("offline.bin");
         std::fs::write(&offline, b"must never hydrate").unwrap();
-        let wide = to_wide(&offline.to_string_lossy());
+        let wide = path_to_wide_null(&offline);
         unsafe {
             SetFileAttributesW(
                 PCWSTR(wide.as_ptr()),
@@ -621,7 +626,7 @@ mod tests {
         assert_eq!(replace_with_readonly_hardlink(&b, &a, None).unwrap(), 0);
 
         // Clear readonly before tempdir drop
-        let wide = to_wide(&b.to_string_lossy());
+        let wide = path_to_wide_null(&b);
         unsafe {
             let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0x20));
         }
@@ -682,5 +687,63 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp link must be cleaned up");
+    }
+
+    #[test]
+    fn extent_chunks_cover_the_file_and_stay_below_four_gib() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(extent_chunks(0).count(), 0);
+        assert_eq!(extent_chunks(4096).collect::<Vec<_>>(), [(0, 4096)]);
+        assert_eq!(extent_chunks(GIB).collect::<Vec<_>>(), [(0, GIB)]);
+        for total in [5 * GIB + 65_536, 4 * GIB, 9 * GIB + 4096] {
+            let mut next = 0;
+            for (offset, len) in extent_chunks(total) {
+                assert_eq!(offset, next, "no gap or overlap");
+                assert!(len > 0 && len < 4 * GIB);
+                assert_eq!(offset % 65_536, 0, "cluster aligned");
+                next = offset + len;
+            }
+            assert_eq!(next, total);
+        }
+    }
+
+    #[test]
+    fn swap_into_place_replaces_read_only_files_and_basic_info_is_kept() {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("dest.bin");
+        let temp = dir.path().join("temp.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let dest_file = File::options().write(true).open(&dest).unwrap();
+        dest_file.set_modified(old_time).unwrap();
+        drop(dest_file);
+        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&dest, perms).unwrap();
+
+        let info = {
+            let f = open_cloud_safe_read(&dest).unwrap();
+            query_handle_basic_info(HANDLE(f.as_raw_handle())).unwrap()
+        };
+        let f = File::options().write(true).open(&temp).unwrap();
+        assert!(apply_basic_info(HANDLE(f.as_raw_handle()), &info));
+        drop(f);
+
+        swap_into_place(&temp, &dest, "test").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!temp.exists());
+        let meta = std::fs::metadata(&dest).unwrap();
+        assert_eq!(meta.modified().unwrap(), old_time);
+        assert!(meta.permissions().readonly());
+
+        // Let the temp dir be removed.
+        let wide = path_to_wide_null(&dest);
+        unsafe {
+            let attrs = meta.file_attributes() & !FILE_ATTRIBUTE_READONLY.0;
+            let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs));
+        }
     }
 }

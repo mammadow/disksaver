@@ -7,9 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -21,38 +19,10 @@ use windows::Win32::System::Ioctl::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
+use crate::win::util::{HandleGuard, path_to_wide_null, win32_err};
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII handle guard ensuring handles are closed.
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 /// Canonicalizes a path into NT namespace format `\??\C:\...` required for NTFS Mount Points.
 fn to_nt_namespace_path(path: &Path) -> Result<(String, String)> {
@@ -141,7 +111,7 @@ pub fn create_mount_point_junction(link_path: &Path, target_dir: &Path) -> Resul
         buffer[print_dest_start + i * 2 + 1] = b[1];
     }
 
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     // SAFETY: Opening link directory with FILE_FLAG_OPEN_REPARSE_POINT and FILE_FLAG_BACKUP_SEMANTICS
     // for issuing FSCTL_SET_REPARSE_POINT.
     let handle = unsafe {
@@ -193,7 +163,7 @@ pub fn create_mount_point_junction(link_path: &Path, target_dir: &Path) -> Resul
 
 /// Reads the target directory path from a directory junction.
 pub fn read_mount_point_target(link_path: &Path) -> Result<PathBuf> {
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     // SAFETY: Opening directory handle to query reparse point data.
     let handle = unsafe {
         CreateFileW(
@@ -292,7 +262,7 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
     // In Windows, removing a directory junction via RemoveDirectoryW removes the junction
     // point itself without recursing or touching the target contents.
     // We also attempt FSCTL_DELETE_REPARSE_POINT as an additional safeguard.
-    let link_w = to_wide(&link_path.to_string_lossy());
+    let link_w = path_to_wide_null(link_path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(link_w.as_ptr()),
@@ -328,7 +298,8 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
         };
     }
 
-    if link_path.exists() {
+    // `exists()` would follow a link whose target is gone and skip the removal.
+    if fs::symlink_metadata(link_path).is_ok() {
         fs::remove_dir(link_path)?;
     }
 
@@ -338,7 +309,7 @@ pub fn remove_junction_link_only(link_path: &Path) -> Result<()> {
 /// Resolves the canonical final filesystem path of an existing directory (following junctions/reparse
 /// points) via `GetFinalPathNameByHandleW` (§8.6).
 pub fn resolve_final_path_by_handle(dir_path: &Path) -> Result<PathBuf> {
-    let dir_w = to_wide(&dir_path.to_string_lossy());
+    let dir_w = path_to_wide_null(dir_path);
     // SAFETY: Opening directory without FILE_FLAG_OPEN_REPARSE_POINT so Windows resolves
     // junctions/mount points to their target handle before querying GetFinalPathNameByHandleW.
     let handle = unsafe {

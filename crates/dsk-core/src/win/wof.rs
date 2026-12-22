@@ -13,11 +13,8 @@ use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
 use crate::win::process::{hidden_command, hidden_command_with_flags};
+use crate::win::util::{HandleGuard, path_to_wide_null, to_wide};
 use crate::win::volume::system32_dir;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
 
 /// RAII guard placing the current thread in Windows low-priority background I/O & CPU mode
 /// (`THREAD_MODE_BACKGROUND_BEGIN`) for WOF compression and restoring it on drop (§8.1).
@@ -55,7 +52,7 @@ impl Drop for BackgroundThreadGuard {
 
 /// Queries the actual physical disk allocation size of a file via `GetCompressedFileSizeW`.
 pub fn allocated_file_size(path: &Path) -> std::io::Result<u64> {
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     let mut high = 0u32;
     // SAFETY: wide is null-terminated; high receives the upper 32 bits of the compressed size.
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
@@ -205,31 +202,18 @@ const ATTR_SKIP_FOR_WOF: u32 = 0x0000_0004 // SYSTEM
     | 0x0004_0000 // RECALL_ON_OPEN
     | 0x0040_0000; // RECALL_ON_DATA_ACCESS
 
-struct OwnedHandle(windows::Win32::Foundation::HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: the handle was returned by CreateFileW and is closed exactly once.
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 fn open_for_wof(
     path: &Path,
     access: u32,
     share: u32,
     no_follow: bool,
-) -> std::result::Result<OwnedHandle, u32> {
+) -> std::result::Result<HandleGuard, u32> {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
         OPEN_EXISTING,
     };
-    let wide = crate::win::cleaner::path_to_wide_null(path);
-    // SAFETY: `wide` is NUL-terminated; the handle is owned by `OwnedHandle`.
+    let wide = path_to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated; the handle is owned by `HandleGuard`.
     let h = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -246,7 +230,7 @@ fn open_for_wof(
         )
     };
     match h {
-        Ok(h) => Ok(OwnedHandle(h)),
+        Ok(h) => Ok(HandleGuard(h)),
         Err(e) => Err((e.code().0 as u32) & 0xFFFF),
     }
 }
@@ -327,7 +311,7 @@ pub fn wof_compress_file(path: &Path, root: &Path, algo: WofAlgorithm) -> WofFil
 /// WOF algorithm of a file compressed by the file provider, or `None`.
 pub fn wof_file_algorithm(path: &Path) -> Option<WofAlgorithm> {
     use windows::Win32::Storage::FileSystem::{WOF_PROVIDER_FILE, WofIsExternalFile};
-    let wide = to_wide(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     let mut is_external = windows_core::BOOL(0);
     let mut provider = 0u32;
     let mut info = FileProviderExternalInfoV1 {

@@ -6,6 +6,7 @@ pub mod decisions;
 pub mod dir_scanner;
 pub mod fileinfo;
 pub mod install;
+pub mod job;
 pub mod junction;
 pub mod os_handlers;
 pub mod pipe;
@@ -18,6 +19,7 @@ pub mod restore;
 pub mod sysinfo;
 pub mod tray;
 pub mod usn;
+mod util;
 pub mod volume;
 pub mod wof;
 pub mod wsl;
@@ -50,7 +52,8 @@ pub use process::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, hidden_command, hidden_command_with_flags,
 };
 pub use recycle::{
-    RecycleOutcome, move_to_recycle_bin, open_item, recycle_replaced_original, reveal_in_explorer,
+    JournaledRecycle, RecycleOutcome, move_to_recycle_bin, open_item, recycle_and_journal,
+    recycle_replaced_original, reveal_in_explorer,
 };
 pub use restore::{
     RestorePointOutcome, create_restore_point_if_enabled, parse_dism_uninstall_window_days,

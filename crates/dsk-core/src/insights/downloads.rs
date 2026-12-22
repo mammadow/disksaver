@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
+use crate::clean::deny::normalize_win_path_str;
 use crate::index::{Index, NodeFlags, NodeId};
 use crate::insights::current_min2000;
 use crate::win::prefetch::InstalledAppRecord;
@@ -197,13 +198,41 @@ fn extracted_share(index: &Index, folder: NodeId, names: &[String]) -> (u32, u32
     (matched, files.len() as u32)
 }
 
-/// Downloads folders of the current user (the Known Folder may have been moved).
+/// Downloads folders of the current user: where Windows says it is now (the owner may have moved
+/// it to another drive) and the default place, which often still holds files after a move.
 pub fn downloads_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        roots.push(PathBuf::from(home).join("Downloads"));
+    let current = crate::win::decisions::UserLibrary::Downloads.current_path();
+    let default = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
+    distinct_roots(current.into_iter().chain(default))
+}
+
+/// Drops repeated folders and folders inside another one, which would be listed twice.
+fn distinct_roots(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let key = |p: &PathBuf| format!("{}\\", normalize_win_path_str(p).to_lowercase());
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for p in candidates {
+        let k = key(&p);
+        if roots.iter().any(|r| k.starts_with(&key(r))) {
+            continue;
+        }
+        roots.retain(|r| !key(r).starts_with(&k));
+        roots.push(p);
     }
     roots
+}
+
+/// Confidence that an archive was extracted, from how many of its files were found.
+fn extraction_confidence(matched: u32, total: u32) -> u8 {
+    let (matched, total) = (u64::from(matched), u64::from(total));
+    if total == 0 {
+        0
+    } else if matched * 10 >= total * 9 {
+        90
+    } else if matched * 2 >= total {
+        60
+    } else {
+        0
+    }
 }
 
 /// Analyzes the Downloads folders in `index`.
@@ -317,14 +346,7 @@ pub fn scan_downloads(
                                 .max_by_key(|x| x.0)
                                 .unwrap_or((0, t));
                             let (m, t) = if m2 > m { (m2, t2) } else { (m, t) };
-                            let conf = if t > 0 && m * 10 >= t * 9 {
-                                90
-                            } else if m * 2 >= t {
-                                60
-                            } else {
-                                0
-                            };
-                            (m, t, conf)
+                            (m, t, extraction_confidence(m, t))
                         }
                         _ => (0, 0, 55),
                     };
@@ -442,6 +464,29 @@ mod tests {
             Some("NVIDIA CUDA Toolkit 13.2")
         );
         assert_eq!(match_installed("setup", &installed), None);
+    }
+
+    #[test]
+    fn extraction_needs_evidence() {
+        assert_eq!(extraction_confidence(0, 0), 0, "only folder entries");
+        assert_eq!(extraction_confidence(0, 3), 0);
+        assert_eq!(extraction_confidence(1, 2), 60);
+        assert_eq!(extraction_confidence(9, 10), 90);
+    }
+
+    #[test]
+    fn download_folders_are_listed_once() {
+        let roots = |v: &[&str]| distinct_roots(v.iter().map(PathBuf::from));
+        assert_eq!(roots(&[r"D:\Downloads", r"C:\Users\a\Downloads"]).len(), 2);
+        assert_eq!(
+            roots(&[r"C:\Users\a\Downloads", r"c:\users\A\downloads\"]),
+            [PathBuf::from(r"C:\Users\a\Downloads")]
+        );
+        assert_eq!(
+            roots(&[r"C:\Users\a\Downloads\new", r"C:\Users\a\Downloads"]),
+            [PathBuf::from(r"C:\Users\a\Downloads")]
+        );
+        assert_eq!(roots(&[r"C:\Down", r"C:\Downloads"]).len(), 2);
     }
 
     fn make_zip(names: &[&str]) -> Vec<u8> {

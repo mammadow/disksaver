@@ -8,16 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-};
+use windows::Win32::Foundation::{E_ABORT, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT, COINIT_APARTMENTTHREADED,
-    COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSIDFromString, CoCreateInstance, CoTaskMemFree,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::LegacyWindowsEnvironmentFeatures::{
     EMPTY_VOLUME_CACHE_FLAGS, EVCF_REMOVEFROMLIST, IEmptyVolumeCache, IEmptyVolumeCache2,
@@ -26,6 +23,8 @@ use windows::Win32::UI::LegacyWindowsEnvironmentFeatures::{
 use windows::core::{Interface, PCWSTR, PWSTR};
 
 use crate::error::{DskError, Result};
+use crate::win::job::ProcessTree;
+use crate::win::util::{ComApartmentGuard, RegKeyGuard, to_wide, win32_err};
 
 /// Public information about an enumerated or estimated VolumeCaches handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,72 +41,6 @@ pub struct CommandOutcome {
     pub ran: bool,
     pub exit_code: Option<i32>,
     pub detail: String,
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn win32_err(ctx: &'static str, code: u32) -> DskError {
-    let clean_code = if (code & 0xFFFF_0000) == 0x8007_0000 {
-        code & 0xFFFF
-    } else {
-        code
-    };
-    DskError::Win32 {
-        ctx,
-        code: clean_code,
-    }
-}
-
-/// RAII guard for HKEY registry handles.
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if self.0 != HKEY::default() {
-            // SAFETY: self.0 is a valid open HKEY and is closed exactly once.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
-
-/// RAII guard for CoInitializeEx / CoUninitialize.
-pub(crate) struct ComApartmentGuard {
-    need_uninit: bool,
-}
-
-impl ComApartmentGuard {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: CoInitializeEx is called with standard STA flags for VolumeCache COM handlers.
-        let hr = unsafe {
-            CoInitializeEx(
-                None,
-                COINIT(COINIT_APARTMENTTHREADED.0 | COINIT_DISABLE_OLE1DDE.0),
-            )
-        };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self { need_uninit: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            // Thread already belongs to an MTA apartment. Must NOT call CoUninitialize() on drop.
-            Ok(Self { need_uninit: false })
-        } else {
-            Err(win32_err("CoInitializeEx", hr.0 as u32))
-        }
-    }
-}
-
-impl Drop for ComApartmentGuard {
-    fn drop(&mut self) {
-        if self.need_uninit {
-            // SAFETY: CoUninitialize balances the successful S_OK/S_FALSE CoInitializeEx call.
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 /// RAII guard for PWSTR allocated by COM handlers via `CoTaskMemAlloc`.
@@ -145,9 +78,9 @@ impl CoTaskMemPwstr {
 }
 
 /// RAII guard to invoke `IEmptyVolumeCache::Deactivate` on scope exit.
-struct VcDeactivateGuard<'a>(&'a IEmptyVolumeCache);
+struct VcDeactivateGuard(IEmptyVolumeCache);
 
-impl<'a> Drop for VcDeactivateGuard<'a> {
+impl Drop for VcDeactivateGuard {
     fn drop(&mut self) {
         // SAFETY: Deactivate is invoked once on an initialized IEmptyVolumeCache before release.
         unsafe {
@@ -317,161 +250,172 @@ pub fn lookup_handler_clsid(handler_key: &str) -> Result<Option<String>> {
     }
 }
 
+/// An instantiated and initialized `VolumeCaches` handler.
+///
+/// Fields drop in declaration order, which is the teardown order COM needs: `Deactivate`, free
+/// the handler's strings, release the interfaces, close the registry key, leave the apartment.
+struct ActiveHandler {
+    _deactivate: VcDeactivateGuard,
+    display_name: CoTaskMemPwstr,
+    _description: CoTaskMemPwstr,
+    _button_text: CoTaskMemPwstr,
+    cache: IEmptyVolumeCache,
+    _unknown: windows::core::IUnknown,
+    _key: RegKeyGuard,
+    _apartment: ComApartmentGuard,
+    clsid: String,
+    /// The handler asked to be left out of the list: it has nothing to clean on this volume.
+    not_applicable: bool,
+}
+
+impl ActiveHandler {
+    fn open(handler_key: &str, volume_root: &str) -> Result<Self> {
+        let clsid = lookup_handler_clsid(handler_key)?
+            .ok_or_else(|| win32_err("VolumeCaches key not found", ERROR_FILE_NOT_FOUND.0))?;
+
+        let apartment = ComApartmentGuard::new()?;
+
+        let clsid_w = to_wide(&clsid);
+        // SAFETY: Converting CLSID string to GUID.
+        let guid = unsafe { CLSIDFromString(PCWSTR(clsid_w.as_ptr())) }
+            .map_err(|e| win32_err("CLSIDFromString", e.code().0 as u32))?;
+
+        // SAFETY: Instantiating in-process COM server.
+        let unknown: windows::core::IUnknown =
+            unsafe { CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| win32_err("CoCreateInstance", e.code().0 as u32))?;
+
+        let subkey_w = to_wide(&format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\{handler_key}"
+        ));
+        let mut hkey = HKEY::default();
+        // SAFETY: Opening HKLM subkey handle for handler Initialize.
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS {
+            return Err(win32_err("RegOpenKeyExW", open_res.0));
+        }
+        let key = RegKeyGuard(hkey);
+
+        let vol_w = to_wide(volume_root);
+        let key_w = to_wide(handler_key);
+        let mut display_name = CoTaskMemPwstr(PWSTR::null());
+        let mut description = CoTaskMemPwstr(PWSTR::null());
+        let mut button_text = CoTaskMemPwstr(PWSTR::null());
+        let mut flags = EMPTY_VOLUME_CACHE_FLAGS(0);
+
+        // Try IEmptyVolumeCache2 first, fallback to IEmptyVolumeCache.
+        let cache: IEmptyVolumeCache = if let Ok(vc2) = unknown.cast::<IEmptyVolumeCache2>() {
+            // SAFETY: InitializeEx called with open registry key and volume root.
+            unsafe {
+                vc2.InitializeEx(
+                    hkey,
+                    PCWSTR(vol_w.as_ptr()),
+                    PCWSTR(key_w.as_ptr()),
+                    &mut display_name.0,
+                    &mut description.0,
+                    &mut button_text.0,
+                    &mut flags,
+                )
+            }
+            .map_err(|e| win32_err("IEmptyVolumeCache2::InitializeEx", e.code().0 as u32))?;
+            (*vc2).clone()
+        } else {
+            let vc1: IEmptyVolumeCache = unknown
+                .cast::<IEmptyVolumeCache>()
+                .map_err(|e| win32_err("IEmptyVolumeCache cast", e.code().0 as u32))?;
+            // SAFETY: Initialize called with open registry key and volume root.
+            unsafe {
+                vc1.Initialize(
+                    hkey,
+                    PCWSTR(vol_w.as_ptr()),
+                    &mut display_name.0,
+                    &mut description.0,
+                    &mut flags,
+                )
+            }
+            .map_err(|e| win32_err("IEmptyVolumeCache::Initialize", e.code().0 as u32))?;
+            vc1
+        };
+
+        Ok(Self {
+            _deactivate: VcDeactivateGuard(cache.clone()),
+            display_name,
+            _description: description,
+            _button_text: button_text,
+            cache,
+            _unknown: unknown,
+            _key: key,
+            _apartment: apartment,
+            clsid,
+            not_applicable: (flags.0 & EVCF_REMOVEFROMLIST.0) != 0,
+        })
+    }
+
+    /// Bytes the handler could free now.
+    fn space_used(&self, cb: &IEmptyVolumeCacheCallBack) -> Result<u64> {
+        let mut space_used = 0u64;
+        // SAFETY: GetSpaceUsed is called with valid callback and out-pointer.
+        unsafe { self.cache.GetSpaceUsed(&mut space_used, cb) }
+            .map_err(|e| handler_call_error("IEmptyVolumeCache::GetSpaceUsed", e))?;
+        Ok(space_used)
+    }
+}
+
+/// Our callback aborts a handler call with `E_ABORT` when the user cancels.
+fn handler_call_error(ctx: &'static str, e: windows::core::Error) -> DskError {
+    if e.code() == E_ABORT {
+        DskError::Cancelled
+    } else {
+        win32_err(ctx, e.code().0 as u32)
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(DskError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 /// Estimates space used by a curated Windows `VolumeCaches` COM handler.
 pub fn estimate_os_handler(
     handler_key: &str,
     volume_root: &str,
     cancel: &AtomicBool,
 ) -> Result<OsHandlerInfo> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
-
-    let clsid = match lookup_handler_clsid(handler_key)? {
-        Some(c) => c,
-        None => {
-            return Err(win32_err(
-                "VolumeCaches key not found",
-                ERROR_FILE_NOT_FOUND.0,
-            ));
-        }
+    check_cancelled(cancel)?;
+    let handler = ActiveHandler::open(handler_key, volume_root)?;
+    let info = |space_used: u64| OsHandlerInfo {
+        key_name: handler_key.to_string(),
+        clsid: handler.clsid.clone(),
+        display_name: handler.display_name.to_string_lossy(),
+        space_used,
     };
-
-    let _com_guard = ComApartmentGuard::new()?;
-
-    let clsid_w = to_wide(&clsid);
-    // SAFETY: Converting CLSID string to GUID.
-    let guid = unsafe { CLSIDFromString(PCWSTR(clsid_w.as_ptr())) }
-        .map_err(|e| win32_err("CLSIDFromString", e.code().0 as u32))?;
-
-    // SAFETY: Instantiating in-process COM server.
-    let unk: windows::core::IUnknown =
-        unsafe { CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| win32_err("CoCreateInstance", e.code().0 as u32))?;
-
-    let subkey =
-        format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\{handler_key}");
-    let subkey_w = to_wide(&subkey);
-    let mut hkey = HKEY::default();
-    // SAFETY: Opening HKLM subkey handle for handler Initialize.
-    let open_res = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_w.as_ptr()),
-            None,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if open_res != ERROR_SUCCESS {
-        return Err(win32_err("RegOpenKeyExW", open_res.0));
+    if handler.not_applicable {
+        return Ok(info(0));
     }
-    let _key_guard = RegKeyGuard(hkey);
-
-    let vol_w = to_wide(volume_root);
-    let key_w = to_wide(handler_key);
-
-    let mut display_name_pwstr = PWSTR::null();
-    let mut description_pwstr = PWSTR::null();
-    let mut btn_text_pwstr = PWSTR::null();
-    let mut flags = EMPTY_VOLUME_CACHE_FLAGS(0);
-
-    // Try IEmptyVolumeCache2 first, fallback to IEmptyVolumeCache.
-    let cache: IEmptyVolumeCache = if let Ok(vc2) = unk.cast::<IEmptyVolumeCache2>() {
-        // SAFETY: InitializeEx called with open registry key and volume root.
-        let init_res = unsafe {
-            vc2.InitializeEx(
-                hkey,
-                PCWSTR(vol_w.as_ptr()),
-                PCWSTR(key_w.as_ptr()),
-                &mut display_name_pwstr,
-                &mut description_pwstr,
-                &mut btn_text_pwstr,
-                &mut flags,
-            )
-        };
-        if let Err(e) = init_res {
-            return Err(win32_err(
-                "IEmptyVolumeCache2::InitializeEx",
-                e.code().0 as u32,
-            ));
-        }
-        (*vc2).clone()
-    } else {
-        let vc1: IEmptyVolumeCache = unk
-            .cast::<IEmptyVolumeCache>()
-            .map_err(|e| win32_err("IEmptyVolumeCache cast", e.code().0 as u32))?;
-        // SAFETY: Initialize called with open registry key and volume root.
-        let init_res = unsafe {
-            vc1.Initialize(
-                hkey,
-                PCWSTR(vol_w.as_ptr()),
-                &mut display_name_pwstr,
-                &mut description_pwstr,
-                &mut flags,
-            )
-        };
-        if let Err(e) = init_res {
-            return Err(win32_err(
-                "IEmptyVolumeCache::Initialize",
-                e.code().0 as u32,
-            ));
-        }
-        vc1
-    };
-
-    // RAII guards for COM allocated strings and Deactivate teardown.
-    let display_guard = CoTaskMemPwstr(display_name_pwstr);
-    let _desc_guard = CoTaskMemPwstr(description_pwstr);
-    let _btn_guard = CoTaskMemPwstr(btn_text_pwstr);
-    let _deact_guard = VcDeactivateGuard(&cache);
-
-    if (flags.0 & EVCF_REMOVEFROMLIST.0) != 0 {
-        return Ok(OsHandlerInfo {
-            key_name: handler_key.to_string(),
-            clsid,
-            display_name: display_guard.to_string_lossy(),
-            space_used: 0,
-        });
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
+    check_cancelled(cancel)?;
 
     let progress_bytes = Arc::new(AtomicU64::new(0));
     let (_cancel_guard, cancel_slot) = CancelSlotGuard::new(cancel);
-    let cb_obj = EmptyVolumeCacheCallBack {
+    let cb: IEmptyVolumeCacheCallBack = EmptyVolumeCacheCallBack {
         cancel_slot,
         progress: Arc::clone(&progress_bytes),
-    };
-    let cb: IEmptyVolumeCacheCallBack = cb_obj.into();
-
-    let mut space_used: u64 = 0;
-    // SAFETY: GetSpaceUsed is called with valid callback and out-pointer.
-    let space_res = unsafe { cache.GetSpaceUsed(&mut space_used, &cb) };
-    if let Err(e) = space_res {
-        if e.code() == E_ABORT {
-            return Err(DskError::Cancelled);
-        }
-        return Err(win32_err(
-            "IEmptyVolumeCache::GetSpaceUsed",
-            e.code().0 as u32,
-        ));
     }
+    .into();
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
-
-    let final_space = space_used.max(progress_bytes.load(Ordering::Relaxed));
-
-    Ok(OsHandlerInfo {
-        key_name: handler_key.to_string(),
-        clsid,
-        display_name: display_guard.to_string_lossy(),
-        space_used: final_space,
-    })
+    let space_used = handler.space_used(&cb)?;
+    check_cancelled(cancel)?;
+    Ok(info(space_used.max(progress_bytes.load(Ordering::Relaxed))))
 }
 
 /// Executes `Purge` on a curated Windows `VolumeCaches` COM handler.
@@ -483,167 +427,39 @@ pub fn purge_os_handler(
     est_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<u64> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
+    check_cancelled(cancel)?;
     if est_bytes == 0 {
         return Ok(0);
     }
-
-    let clsid = match lookup_handler_clsid(handler_key)? {
-        Some(c) => c,
-        None => {
-            return Err(win32_err(
-                "VolumeCaches key not found",
-                ERROR_FILE_NOT_FOUND.0,
-            ));
-        }
-    };
-
-    let _com_guard = ComApartmentGuard::new()?;
-
-    let clsid_w = to_wide(&clsid);
-    // SAFETY: Converting CLSID string to GUID.
-    let guid = unsafe { CLSIDFromString(PCWSTR(clsid_w.as_ptr())) }
-        .map_err(|e| win32_err("CLSIDFromString", e.code().0 as u32))?;
-
-    // SAFETY: Instantiating in-process COM server.
-    let unk: windows::core::IUnknown =
-        unsafe { CoCreateInstance(&guid, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| win32_err("CoCreateInstance", e.code().0 as u32))?;
-
-    let subkey =
-        format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\{handler_key}");
-    let subkey_w = to_wide(&subkey);
-    let mut hkey = HKEY::default();
-    // SAFETY: Opening HKLM subkey handle for handler Initialize.
-    let open_res = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey_w.as_ptr()),
-            None,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if open_res != ERROR_SUCCESS {
-        return Err(win32_err("RegOpenKeyExW", open_res.0));
-    }
-    let _key_guard = RegKeyGuard(hkey);
-
-    let vol_w = to_wide(volume_root);
-    let key_w = to_wide(handler_key);
-
-    let mut display_name_pwstr = PWSTR::null();
-    let mut description_pwstr = PWSTR::null();
-    let mut btn_text_pwstr = PWSTR::null();
-    let mut flags = EMPTY_VOLUME_CACHE_FLAGS(0);
-
-    let cache: IEmptyVolumeCache = if let Ok(vc2) = unk.cast::<IEmptyVolumeCache2>() {
-        // SAFETY: InitializeEx called with open registry key and volume root.
-        let init_res = unsafe {
-            vc2.InitializeEx(
-                hkey,
-                PCWSTR(vol_w.as_ptr()),
-                PCWSTR(key_w.as_ptr()),
-                &mut display_name_pwstr,
-                &mut description_pwstr,
-                &mut btn_text_pwstr,
-                &mut flags,
-            )
-        };
-        if let Err(e) = init_res {
-            return Err(win32_err(
-                "IEmptyVolumeCache2::InitializeEx",
-                e.code().0 as u32,
-            ));
-        }
-        (*vc2).clone()
-    } else {
-        let vc1: IEmptyVolumeCache = unk
-            .cast::<IEmptyVolumeCache>()
-            .map_err(|e| win32_err("IEmptyVolumeCache cast", e.code().0 as u32))?;
-        // SAFETY: Initialize called with open registry key and volume root.
-        let init_res = unsafe {
-            vc1.Initialize(
-                hkey,
-                PCWSTR(vol_w.as_ptr()),
-                &mut display_name_pwstr,
-                &mut description_pwstr,
-                &mut flags,
-            )
-        };
-        if let Err(e) = init_res {
-            return Err(win32_err(
-                "IEmptyVolumeCache::Initialize",
-                e.code().0 as u32,
-            ));
-        }
-        vc1
-    };
-
-    let _display_guard = CoTaskMemPwstr(display_name_pwstr);
-    let _desc_guard = CoTaskMemPwstr(description_pwstr);
-    let _btn_guard = CoTaskMemPwstr(btn_text_pwstr);
-    let _deact_guard = VcDeactivateGuard(&cache);
-
-    if (flags.0 & EVCF_REMOVEFROMLIST.0) != 0 {
+    let handler = ActiveHandler::open(handler_key, volume_root)?;
+    if handler.not_applicable {
         return Ok(0);
     }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
+    check_cancelled(cancel)?;
 
     let progress_bytes = Arc::new(AtomicU64::new(0));
     let (_cancel_guard, cancel_slot) = CancelSlotGuard::new(cancel);
-    let cb_obj = EmptyVolumeCacheCallBack {
+    let cb: IEmptyVolumeCacheCallBack = EmptyVolumeCacheCallBack {
         cancel_slot,
         progress: Arc::clone(&progress_bytes),
+    }
+    .into();
+
+    // Query space before purging: handlers purge at most what they are asked for.
+    let bytes_to_purge = match handler.space_used(&cb)? {
+        0 => est_bytes,
+        current => current,
     };
-    let cb: IEmptyVolumeCacheCallBack = cb_obj.into();
-
-    let mut current_space: u64 = 0;
-    // SAFETY: Query space before purging to verify availability.
-    let space_res = unsafe { cache.GetSpaceUsed(&mut current_space, &cb) };
-    if let Err(e) = space_res {
-        if e.code() == E_ABORT {
-            return Err(DskError::Cancelled);
-        }
-        return Err(win32_err(
-            "IEmptyVolumeCache::GetSpaceUsed",
-            e.code().0 as u32,
-        ));
-    }
-
-    let bytes_to_purge = if current_space > 0 {
-        current_space
-    } else {
-        est_bytes
-    };
-    if bytes_to_purge == 0 {
-        return Ok(0);
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DskError::Cancelled);
-    }
+    check_cancelled(cancel)?;
 
     // SAFETY: Purge is called with verified bytes to purge and callback.
-    let purge_res = unsafe { cache.Purge(bytes_to_purge, &cb) };
-    if let Err(e) = purge_res {
-        if e.code() == E_ABORT {
-            return Err(DskError::Cancelled);
-        }
-        return Err(win32_err("IEmptyVolumeCache::Purge", e.code().0 as u32));
-    }
+    unsafe { handler.cache.Purge(bytes_to_purge, &cb) }
+        .map_err(|e| handler_call_error("IEmptyVolumeCache::Purge", e))?;
 
-    let freed = progress_bytes.load(Ordering::Relaxed);
-    if freed > 0 {
-        Ok(freed)
-    } else {
-        Ok(bytes_to_purge)
-    }
+    Ok(match progress_bytes.load(Ordering::Relaxed) {
+        0 => bytes_to_purge,
+        freed => freed,
+    })
 }
 
 /// Resolves an executable name across explicit `path_var` and `pathext_var` values.
@@ -652,6 +468,9 @@ pub fn purge_os_handler(
 /// If `program` already has a known `PATHEXT` extension, it is checked directly.
 /// Otherwise (extensionless or non-`PATHEXT` dot in name), candidates with `PATHEXT`
 /// extensions are prioritized over extensionless companion scripts.
+///
+/// Empty and relative `PATH` entries (a stray `;;` or `.`) are skipped: they mean "the current
+/// directory", where anyone could have left a file named like the tool.
 pub fn find_program_in_path(
     program: &str,
     path_var: Option<&OsStr>,
@@ -716,7 +535,7 @@ pub fn find_program_in_path(
     }
 
     let path_val = path_var?;
-    for dir in std::env::split_paths(path_val) {
+    for dir in std::env::split_paths(path_val).filter(|d| d.is_absolute()) {
         if has_pathext {
             let direct = dir.join(prog_path);
             if direct.is_file() {
@@ -752,7 +571,6 @@ pub fn find_program_on_path(program: &str) -> Option<PathBuf> {
     )
 }
 
-/// Executes an external cleanup command with timeout and cancellation safety.
 /// Resolves a rule's tool: the first `candidates` template (`%VAR%` expanded) that names an
 /// existing regular file, else `program` on `PATH`.
 pub fn resolve_rule_program(program: &str, candidates: &[String]) -> Option<PathBuf> {
@@ -779,6 +597,8 @@ pub fn resolve_rule_program(program: &str, candidates: &[String]) -> Option<Path
     find_program_on_path(program)
 }
 
+/// Executes an external cleanup command with timeout and cancellation safety. Stopping it early
+/// also stops the processes it started (`npm.cmd` runs `node.exe`, for example).
 pub fn run_clean_command(
     program: &str,
     args: &[String],
@@ -820,19 +640,25 @@ pub fn run_clean_command(
     cmd.stderr(std::process::Stdio::null());
 
     let mut child = cmd.spawn()?;
+    let tree = ProcessTree::attach(&child);
+    let stop = |child: &mut std::process::Child| {
+        if let Some(tree) = &tree {
+            tree.terminate();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let start = Instant::now();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             return Err(DskError::Cancelled);
         }
 
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             return Ok(CommandOutcome {
                 ran: true,
                 exit_code: None,
@@ -859,6 +685,48 @@ pub fn run_clean_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_and_empty_path_entries_are_never_searched() {
+        // `cargo test` runs with the crate directory as the current directory.
+        assert!(Path::new("Cargo.toml").is_file());
+        let pathext = Some(OsStr::new(".TOML"));
+        for path in ["", ";", ".", r".;;.\src\..", "C:"] {
+            assert_eq!(
+                find_program_in_path("Cargo", Some(OsStr::new(path)), pathext),
+                None,
+                "PATH={path:?}"
+            );
+        }
+        let here = std::env::current_dir().unwrap();
+        let found = find_program_in_path("Cargo", Some(here.as_os_str()), pathext).unwrap();
+        assert!(found.is_absolute());
+    }
+
+    #[test]
+    fn timed_out_command_takes_its_child_processes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow.bat");
+        let held = dir.path().join("out.txt");
+        std::fs::write(&script, "@ping -n 60 127.0.0.1 > \"%~dp0out.txt\"\r\n").unwrap();
+        let out = run_clean_command(
+            &script.to_string_lossy(),
+            &[],
+            1,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(out.ran && out.exit_code.is_none(), "{out:?}");
+        assert!(out.detail.contains("timed out"), "{}", out.detail);
+
+        // While ping.exe lives, its redirected output cannot be deleted.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held.exists() && std::fs::remove_file(&held).is_err() {
+            assert!(Instant::now() < deadline, "ping.exe outlived the command");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     #[test]
     fn lookup_known_volume_cache_handler_on_windows() {

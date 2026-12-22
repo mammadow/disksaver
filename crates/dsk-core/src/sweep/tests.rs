@@ -289,3 +289,47 @@ fn live_sweep_deletes_planned_items_on_disk() {
     assert!(new.exists(), "current generation kept");
     assert!(ws.join("target").join("CACHEDIR.TAG").exists());
 }
+
+#[test]
+fn a_folder_that_keeps_a_cloud_file_is_not_planned_for_removal() {
+    let mut names = NameArena::new();
+    let mut entries = Vec::new();
+    let cloud = NodeFlags::CLOUD | NodeFlags::OFFLINE;
+    for (key, parent_key, name, flags) in [
+        (5, 5, "C:", NodeFlags::DIR),
+        (10, 5, "unit", NodeFlags::DIR),
+        (11, 10, "deep", NodeFlags::DIR),
+        (12, 11, "online-only.bin", cloud),
+        (13, 11, "local.bin", NodeFlags::empty()),
+        (14, 10, "plain", NodeFlags::DIR),
+        (15, 14, "x.bin", NodeFlags::empty()),
+    ] {
+        entries.push(RawEntry {
+            key,
+            parent_key,
+            name: names.push_str(name),
+            flags,
+            logical: 100,
+            allocated: if flags.is_empty() { 100 } else { 0 },
+            mtime: ft(400),
+            atime: ft(400),
+            file_id: key,
+            reparse_tag: 0,
+        });
+    }
+    let mut b = IndexBuilder::new(5, r"C:\", VolumeInfo::default());
+    b.push_batch(EntryBatch { entries, names });
+    let index = b.finish();
+    let unit = index.find_by_path(Path::new(r"C:\unit")).unwrap();
+
+    let mut items = Vec::new();
+    let bytes = push_subtree_items(&index, unit, "unit", &mut items);
+    let mut planned: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+    planned.sort_unstable();
+    assert_eq!(
+        planned,
+        [r"unit\deep\local.bin", r"unit\plain", r"unit\plain\x.bin"],
+        "neither `deep` nor `unit` can be removed"
+    );
+    assert_eq!(bytes, 200);
+}

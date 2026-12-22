@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::compress::{build_encode_args, output_container};
+use super::compress::{build_encode_args, hold_original, output_container, put_back};
 use super::discover::{collect_video_files, estimate_output_bytes, is_excluded_path};
 use super::ffmpeg::{
     AudioStreamInfo, EncoderCaps, ProbeInfo, QualityMetric, SubtitleStreamInfo, VideoStreamInfo,
@@ -498,6 +498,27 @@ fn identical_copies_are_held_back_until_deduplicated() {
             .label()
             .contains("disksaver dupes")
     );
+}
+
+#[test]
+fn a_held_original_goes_back_unless_its_place_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("clip.mp4");
+    std::fs::write(&video, b"original").unwrap();
+    let hold = || {
+        OriginalDisposition::Held(hold_original(&video, Some(&dir.path().join("hold"))).unwrap())
+    };
+
+    let held = hold();
+    assert!(!video.exists());
+    assert!(put_back(&held, &video));
+    assert_eq!(std::fs::read(&video).unwrap(), b"original");
+
+    let held = hold();
+    std::fs::write(&video, b"someone else's").unwrap();
+    assert!(!put_back(&held, &video), "never overwrites");
+    assert_eq!(std::fs::read(&video).unwrap(), b"someone else's");
+    assert!(!put_back(&OriginalDisposition::Recycled, &video));
 }
 
 #[test]
