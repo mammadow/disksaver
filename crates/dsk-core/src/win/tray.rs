@@ -30,12 +30,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, IDYES, KillTimer,
-    LoadIconW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR, MF_STRING,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION,
+    IDYES, IMAGE_ICON, KillTimer, LR_SHARED, LoadIconW, LoadImageW, MB_DEFBUTTON2, MB_ICONQUESTION,
+    MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -429,9 +431,41 @@ impl Drop for WindowClassGuard {
     }
 }
 
+/// The DiskSaver icon embedded in `disksaver-tray.exe` at `width` x `height`, or the generic
+/// program icon when this executable has none (test binaries).
+fn app_icon(width: i32, height: i32) -> HICON {
+    /// Resource ID that `winresource` gives the first icon.
+    const APP_ICON_ID: u16 = 1;
+    // SAFETY: The name is an integer resource ID, not a pointer to read. `LR_SHARED` leaves the
+    // icon owned by the system, so it is never destroyed here.
+    unsafe {
+        GetModuleHandleW(PCWSTR::null())
+            .and_then(|module| {
+                LoadImageW(
+                    Some(module.into()),
+                    PCWSTR(usize::from(APP_ICON_ID) as *const u16),
+                    IMAGE_ICON,
+                    width,
+                    height,
+                    LR_SHARED,
+                )
+            })
+            .map(|handle| HICON(handle.0))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
+
+/// [`app_icon`] at the size the notification area and title bars use.
+fn small_app_icon() -> HICON {
+    // SAFETY: Reads two system metrics.
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+    app_icon(width, height)
+}
+
 /// Puts the DiskSaver icon into the notification area. Returns whether the shell accepted it.
 fn add_tray_icon(hwnd: HWND) -> bool {
-    // SAFETY: Loads a shared system icon and passes a fully initialized structure for `hwnd`.
+    // SAFETY: Passes a fully initialized structure for `hwnd`.
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -439,7 +473,7 @@ fn add_tray_icon(hwnd: HWND) -> bool {
             uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: small_app_icon(),
             ..Default::default()
         };
         write_utf16_fixed(&mut nid.szTip, "DiskSaver Background Monitor");
@@ -1010,17 +1044,12 @@ pub fn run_tray_loop(poll_interval: Duration) -> Result<()> {
             code: GetLastError().0,
         })?;
         let hinst = HINSTANCE(hmod.0);
-        let hicon = LoadIconW(None, IDI_APPLICATION).map_err(|_| DskError::Win32 {
-            ctx: "LoadIconW",
-            code: GetLastError().0,
-        })?;
-
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(tray_wnd_proc),
             hInstance: hinst,
-            hIcon: hicon,
-            hIconSm: hicon,
+            hIcon: app_icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)),
+            hIconSm: small_app_icon(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
