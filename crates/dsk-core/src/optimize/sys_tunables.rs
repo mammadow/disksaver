@@ -70,8 +70,9 @@ pub fn probe_sys_tunables(index: Option<&Index>) -> SystemTunablesStatus {
     let is_laptop_battery_present = battery.is_some();
 
     // 3. Servicing busy
-    let running = running_processes().unwrap_or_default();
-    let servicing_is_busy = servicing_busy(&running).is_some();
+    // Without a process list, assume Windows is busy: that only delays the change.
+    let servicing_is_busy =
+        running_processes().map_or(true, |running| servicing_busy(&running).is_some());
 
     // 4. VSS shadow storage query
     let (vss_used_bytes, vss_max_bytes) = query_vss_shadow_storage(&system_drive);
@@ -91,32 +92,67 @@ pub fn probe_sys_tunables(index: Option<&Index>) -> SystemTunablesStatus {
 }
 
 /// Parses output of `vssadmin list shadowstorage` to extract used and maximum bytes.
+///
+/// vssadmin has no English switch, so when the English labels are missing the sizes are taken by
+/// position: every association lists used, allocated, and maximum space in this order.
 pub fn parse_vssadmin_shadowstorage_output(stdout: &str) -> (Option<u64>, Option<u64>) {
-    let mut used_bytes = None;
-    let mut max_bytes = None;
+    let mut used = None;
+    let mut max = None;
+    let mut english = false;
+    let mut sizes = Vec::new();
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Used Shadow Copy Storage space:") {
-            used_bytes = extract_bytes_from_vssadmin_line(trimmed);
-        } else if trimmed.starts_with("Maximum Shadow Copy Storage space:") {
-            max_bytes = extract_bytes_from_vssadmin_line(trimmed);
+    for line in stdout.lines().map(str::trim) {
+        let Some((label, value)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let size = parse_vssadmin_size(value);
+        match label {
+            "Used Shadow Copy Storage space" => (used, english) = (size, true),
+            "Maximum Shadow Copy Storage space" => (max, english) = (size, true),
+            _ => {}
+        }
+        if size.is_some() || value.trim_end().ends_with(')') {
+            sizes.push(size);
         }
     }
 
-    (used_bytes, max_bytes)
+    match sizes[..] {
+        [used, _, max] if !english => (used, max),
+        _ => (used, max),
+    }
 }
 
-fn extract_bytes_from_vssadmin_line(line: &str) -> Option<u64> {
-    // Example: "Used Shadow Copy Storage space: 4.51 GB (4843479040)"
-    let start = line.rfind('(')?;
-    let end = line.rfind(')')?;
-    if end > start + 1 {
-        let inner = &line[start + 1..end];
-        let num_str: String = inner.chars().filter(|c| c.is_ascii_digit()).collect();
-        return num_str.parse::<u64>().ok();
+/// Reads `4.51 GB (5%)`, `0 bytes (0%)`, or `4.51 GB (4843479040)`. `UNBOUNDED (100%)` is `None`.
+fn parse_vssadmin_size(value: &str) -> Option<u64> {
+    let (size, detail) = value.split_once('(').unwrap_or((value, ""));
+    // Some versions print the exact byte count in the parentheses instead of a percentage.
+    let detail = detail.trim_end().trim_end_matches(')').trim();
+    if !detail.is_empty() && detail.bytes().all(|b| b.is_ascii_digit()) {
+        return detail.parse().ok();
     }
-    None
+
+    let size = size.trim();
+    let unit_at = size.find(|c: char| c.is_alphabetic())?;
+    let (number, unit) = size.split_at(unit_at);
+    let scale: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "bytes" | "byte" | "b" | "octets" => 1,
+        "kb" | "ko" => 1 << 10,
+        "mb" | "mo" => 1 << 20,
+        "gb" | "go" => 1 << 30,
+        "tb" | "to" => 1 << 40,
+        _ => return None,
+    };
+    let number: String = number.chars().filter(|c| !c.is_whitespace()).collect();
+    // Windows prints at most two decimals, so three digits after a separator are a group.
+    let number = match number.rfind(['.', ',']) {
+        Some(i) if number.len() - i - 1 != 3 => {
+            let whole = number[..i].replace(['.', ','], "");
+            format!("{whole}.{}", &number[i + 1..])
+        }
+        _ => number.replace(['.', ','], ""),
+    };
+    let number: f64 = number.parse().ok()?;
+    Some((number * scale as f64) as u64)
 }
 
 fn vss_drive_arg(volume_drive: &str) -> Result<String> {
@@ -370,6 +406,37 @@ Shadow Copy Storage association
         let (used, max) = parse_vssadmin_shadowstorage_output(sample_vss);
         assert_eq!(used, Some(4843479040));
         assert_eq!(max, Some(25595904000));
+
+        // What Windows 10 and 11 print: a percentage instead of the byte count.
+        let gib = |n: f64| Some((n * 1_073_741_824.0) as u64);
+        let percent = sample_vss
+            .replace("(4843479040)", "(5%)")
+            .replace("(5583454208)", "(6%)")
+            .replace("(25595904000)", "(10%)");
+        assert_eq!(
+            parse_vssadmin_shadowstorage_output(&percent),
+            (gib(4.51), gib(23.8))
+        );
+
+        // Translated labels: used, allocated, maximum by position.
+        let german = percent
+            .replace("Used Shadow Copy Storage space", "Verwendet")
+            .replace("Allocated Shadow Copy Storage space", "Zugewiesen")
+            .replace("Maximum Shadow Copy Storage space", "Maximal")
+            .replace("4.51 GB", "4,51 GB");
+        assert_eq!(
+            parse_vssadmin_shadowstorage_output(&german),
+            (gib(4.51), gib(23.8))
+        );
+        assert_eq!(
+            parse_vssadmin_shadowstorage_output("Error: You don't have the correct permissions"),
+            (None, None)
+        );
+
+        assert_eq!(parse_vssadmin_size(" 0 bytes (0%)"), Some(0));
+        assert_eq!(parse_vssadmin_size(" 1,023 MB (1%)"), Some(1023 << 20));
+        assert_eq!(parse_vssadmin_size(" UNBOUNDED (100%)"), None);
+        assert_eq!(parse_vssadmin_size(r")\\?\Volume{12345678}\"), None);
 
         let sample_dism_enabled = r#"
 Deployment Image Servicing and Management tool

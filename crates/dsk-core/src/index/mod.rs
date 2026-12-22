@@ -3,6 +3,7 @@
 pub mod builder;
 pub mod codec;
 pub mod growth;
+mod hashing;
 pub mod names;
 pub mod query;
 pub mod snapshot;

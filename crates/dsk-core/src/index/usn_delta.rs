@@ -11,18 +11,15 @@ use crate::error::Result;
 use crate::index::builder::{EntryBatch, Index, IndexBuilder, NONE, NodeFlags, ROOT, RawEntry};
 use crate::index::names::{NameArena, NameRef};
 use crate::ntfs::usn::UsnDelta;
+use crate::time::{FILETIME_EPOCH_2000, INTERVALS_PER_MINUTE};
 use crate::volume::VolumeInfo;
-
-/// Windows FILETIME ticks for `2000-01-01T00:00:00Z`.
-const FILETIME_2000_01_01: u64 = 125_911_584_000_000_000;
-const TICKS_PER_MINUTE: u64 = 600_000_000;
 
 #[inline]
 fn min2000_to_filetime(min: u32) -> u64 {
     if min == 0 {
         0
     } else {
-        FILETIME_2000_01_01.saturating_add((min as u64).saturating_mul(TICKS_PER_MINUTE))
+        FILETIME_EPOCH_2000.saturating_add((min as u64).saturating_mul(INTERVALS_PER_MINUTE))
     }
 }
 

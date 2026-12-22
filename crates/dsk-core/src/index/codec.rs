@@ -9,6 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::{DskError, Result};
 use crate::index::builder::{Index, NodeFlags};
+use crate::index::hashing::{HashingReader, HashingWriter};
 use crate::index::names::NameArena;
 use crate::scan::{ScanMethod, ScanReport, UsageCheck};
 use crate::volume::VolumeInfo;
@@ -18,62 +19,6 @@ pub const CODEC_VERSION: u32 = 1;
 
 pub const MAX_NODE_COUNT: usize = 50_000_000;
 pub const MAX_NAMES_ARENA_BYTES: usize = 2_000_000_000;
-
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: blake3::Hasher,
-}
-
-impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: blake3::Hasher::new(),
-        }
-    }
-
-    fn finalize_hash(&self) -> blake3::Hash {
-        self.hasher.finalize()
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct HashingReader<R: Read> {
-    inner: R,
-    hasher: blake3::Hasher,
-}
-
-impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            hasher: blake3::Hasher::new(),
-        }
-    }
-
-    fn finalize_hash(&self) -> blake3::Hash {
-        self.hasher.finalize()
-    }
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-}
 
 /// Encodes a [`ScanReport`] into a compact, bounds-checked binary format with BLAKE3 integrity.
 pub fn encode_scan_report(report: &ScanReport, out: &mut impl Write) -> Result<()> {
@@ -188,7 +133,7 @@ pub fn encode_scan_report(report: &ScanReport, out: &mut impl Write) -> Result<(
     hw.flush()?;
 
     // 6. Trailing BLAKE3 checksum
-    let digest = hw.finalize_hash();
+    let digest = hw.hash();
     hw.inner.write_all(digest.as_bytes())?;
     hw.inner.flush()?;
 
@@ -403,7 +348,7 @@ pub fn decode_scan_report(inp: &mut impl Read) -> Result<ScanReport> {
     }
 
     // 6. Verify BLAKE3 digest
-    let expected_hash = hr.finalize_hash();
+    let expected_hash = hr.hash();
     let mut actual_digest = [0u8; 32];
     hr.inner.read_exact(&mut actual_digest)?;
 

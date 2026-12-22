@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustc_hash::FxHasher;
-use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, SetLastError, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
@@ -250,7 +252,14 @@ fn scan_dir_task<'scope>(
         is_restart = false;
 
         let res = unsafe { GetFileInformationByHandleEx(handle, class, buf_ptr, buf_size) };
-        if res.is_err() {
+        if let Err(e) = res {
+            // Anything but the regular end of the listing (a bad sector, a dropped network
+            // share) means part of this folder is missing from the results.
+            if e.code() != ERROR_NO_MORE_FILES.to_hresult()
+                && e.code() != ERROR_FILE_NOT_FOUND.to_hresult()
+            {
+                ctx.skipped.fetch_add(1, Ordering::Relaxed);
+            }
             break;
         }
 

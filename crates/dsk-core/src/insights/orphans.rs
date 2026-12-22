@@ -168,7 +168,6 @@ const SAFE_SYSTEM_AND_RUNTIME_VENDORS: &[&str] = &[
     "ledger live",
     "atomic",
     "wasabiwallet",
-    "gnupg",
     "putty",
     "winscp",
     // Live virtual machines and tool-managed caches: "no matching program" is not evidence of an

@@ -72,6 +72,19 @@ impl DynamicRoots {
     }
 }
 
+/// Whether Steam keeps a manifest for `app_id` in any known library.
+///
+/// The gaming report misses games whose manifest could not be read or whose library is on a
+/// drive that was not scanned. Those are still installed, so ask the disk before calling their
+/// Workshop content orphaned.
+fn has_app_manifest(gaming: &GamingLibraryReport, app_id: &str) -> bool {
+    gaming.library_roots.iter().any(|root| {
+        root.join("steamapps")
+            .join(format!("appmanifest_{app_id}.acf"))
+            .exists()
+    })
+}
+
 /// Computes dynamic roots.
 pub fn dynamic_roots(index: &Index, gaming: &GamingLibraryReport) -> DynamicRoots {
     let mut values: FxHashMap<&'static str, Vec<String>> = FxHashMap::default();
@@ -110,6 +123,7 @@ pub fn dynamic_roots(index: &Index, gaming: &GamingLibraryReport) -> DynamicRoot
                 && !name.is_empty()
                 && name.chars().all(|ch| ch.is_ascii_digit())
                 && !installed.contains(name.as_ref())
+                && !has_app_manifest(gaming, &name)
             {
                 orphan_workshop.push(content.join(name.as_ref()).display().to_string());
             }
@@ -137,6 +151,68 @@ pub fn dynamic_roots(index: &Index, gaming: &GamingLibraryReport) -> DynamicRoot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::{EntryBatch, IndexBuilder, NameArena, RawEntry};
+
+    #[test]
+    fn workshop_content_is_orphaned_only_without_any_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanned = dir.path().join("Scanned");
+        let other_drive = dir.path().join("Other");
+        for lib in [&scanned, &other_drive] {
+            std::fs::create_dir_all(lib.join("steamapps")).unwrap();
+        }
+        // A manifest that cannot be parsed, and one in a library outside the scanned volume.
+        std::fs::write(scanned.join(r"steamapps\appmanifest_10.acf"), "garbage").unwrap();
+        std::fs::write(other_drive.join(r"steamapps\appmanifest_20.acf"), "").unwrap();
+
+        let mut names = NameArena::new();
+        let mut entries = Vec::new();
+        for (key, parent_key, name) in [
+            (5, 5, "X:"),
+            (6, 5, "steamapps"),
+            (7, 6, "workshop"),
+            (8, 7, "content"),
+            (10, 8, "10"),
+            (20, 8, "20"),
+            (30, 8, "30"),
+        ] {
+            entries.push(RawEntry {
+                key,
+                parent_key,
+                name: names.push_str(name),
+                flags: NodeFlags::DIR,
+                logical: 0,
+                allocated: 0,
+                mtime: 0,
+                atime: 0,
+                file_id: key,
+                reparse_tag: 0,
+            });
+        }
+        let root = format!("{}\\", scanned.display());
+        let mut b = IndexBuilder::new(
+            5,
+            &root,
+            crate::volume::VolumeInfo {
+                root: root.clone(),
+                ..Default::default()
+            },
+        );
+        b.push_batch(EntryBatch { entries, names });
+        let index = b.finish();
+
+        let gaming = GamingLibraryReport {
+            library_roots: vec![scanned.clone(), other_drive],
+            ..Default::default()
+        };
+        assert_eq!(
+            dynamic_roots(&index, &gaming).values("DSK_STEAM_ORPHAN_WORKSHOP"),
+            [scanned
+                .join(r"steamapps\workshop\content\30")
+                .display()
+                .to_string()]
+        );
+    }
 
     #[test]
     fn dynamic_templates_expand_per_value() {

@@ -433,7 +433,6 @@ impl GrowthDb {
         &self,
         volume: &str,
         window: GrowthWindow,
-        now_unix: i64,
         limit: usize,
     ) -> Result<GrowthReport> {
         let norm_vol = Self::normalize_volume_key(volume);
@@ -464,7 +463,6 @@ impl GrowthDb {
         // The window ends at the latest snapshot, not at `now`: if the last scan was three days ago,
         // "24h" must still mean the 24 hours before that scan (anchoring on `now` silently turned
         // it into a multi-day comparison).
-        let _ = now_unix;
         let target_ts = latest_ts.saturating_sub(window.seconds());
         // Only compare like with like (same size basis); legacy NULL rows match anything.
         const BASIS_FILTER: &str = "(?3 IS NULL OR size_basis IS NULL OR size_basis = ?3)";
@@ -822,7 +820,7 @@ mod tests {
         db.record_rollup_from_index(&ix_now, "C:\\", now).unwrap();
 
         let report = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 20)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 20)
             .unwrap();
         assert!(report.has_baseline);
         assert!(
@@ -862,7 +860,7 @@ mod tests {
         db.record_rollup_from_index(&ix_now, "C:\\", now).unwrap();
 
         let report = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 20)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 20)
             .unwrap();
         assert!(report.has_baseline);
         assert_eq!(report.baseline_at_unix, Some(baseline_25h));
@@ -906,7 +904,7 @@ mod tests {
             .unwrap();
 
         let rep = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 15)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 15)
             .unwrap();
         assert_eq!(
             rep.runaways.len(),
@@ -940,7 +938,7 @@ mod tests {
         db.record_rollup_with_basis(&mft_scan, "C:\\", now, SizeBasis::Mft)
             .unwrap();
         let rep = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 15)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 15)
             .unwrap();
         assert!(
             !rep.has_baseline,
@@ -952,7 +950,7 @@ mod tests {
         db.record_rollup_with_basis(&mft_base, "C:\\", now - 26 * 3600, SizeBasis::Mft)
             .unwrap();
         let rep = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 15)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 15)
             .unwrap();
         assert!(rep.has_baseline);
         assert_eq!(rep.baseline_at_unix, Some(now - 26 * 3600));
@@ -1002,7 +1000,7 @@ mod tests {
                 .unwrap();
         }
         let rep = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, now, 15)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 15)
             .unwrap();
         assert_eq!(rep.latest_at_unix, Some(now - 3 * day));
         assert_eq!(
@@ -1033,7 +1031,7 @@ mod tests {
         db.record_rollup_with_basis(&ix, "C:\\", 2_000_000_000, SizeBasis::Mft)
             .unwrap();
         let rep = db
-            .compute_growth_since("C:\\", GrowthWindow::H24, 2_000_000_000, 15)
+            .compute_growth_since("C:\\", GrowthWindow::H24, 15)
             .unwrap();
         assert!(rep.has_baseline, "legacy (NULL basis) rows stay comparable");
     }
@@ -1084,7 +1082,7 @@ mod tests {
         db.record_rollup_from_index(&ix_now, "D:\\", now).unwrap();
 
         let rep_7d = db
-            .compute_growth_since("d:/", GrowthWindow::D7, now, 10)
+            .compute_growth_since("d:/", GrowthWindow::D7, 10)
             .unwrap();
         assert!(rep_7d.has_baseline);
         assert_eq!(rep_7d.window, "7d");

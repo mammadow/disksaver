@@ -4,15 +4,15 @@
 //! result, and compress the ones you pick with a verified AV1/HEVC re-encode.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use clap::{Args, ValueEnum};
 use dsk_core::clean::{ActionJournal, DenyContext};
 use dsk_core::video::{
-    BatchReport, CompressOptions, DiscoverOptions, EncoderPref, OriginalDisposition,
-    OriginalPolicy, Quality, SkipReason, TargetCodec, VideoCandidate, VideoDiscovery, VideoEngine,
-    VideoFile, VideoJobOutcome, VideoJobStatus, VideoPhase, app_and_game_roots,
+    BatchReport, CompressOptions, DiscoverOptions, EncoderPref, HeldOriginal, OriginalDisposition,
+    OriginalPolicy, PurgeReport, Quality, SkipReason, TargetCodec, VideoCandidate, VideoDiscovery,
+    VideoEngine, VideoFile, VideoJobOutcome, VideoJobStatus, VideoPhase, app_and_game_roots,
     calibration_category, collect_video_files, discover_videos, is_video_name, list_held_originals,
     purge_held_originals, sample_video,
 };
@@ -160,11 +160,32 @@ fn all_drives() -> Vec<PathBuf> {
     dsk_core::list_volumes()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|v| {
-            let r = v.root.trim_start_matches(r"\\?\").to_string();
-            (r.len() >= 2).then(|| PathBuf::from(format!("{}\\", &r[..2])))
-        })
+        .filter_map(|v| dsk_core::volume_root_of(Path::new(&v.root)).map(PathBuf::from))
         .collect()
+}
+
+/// Exits with a hint when ffmpeg is missing.
+fn require_engine(engine: &Option<VideoEngine>) -> &VideoEngine {
+    engine.as_ref().unwrap_or_else(|| {
+        eprintln!("This needs ffmpeg. Install it or pass --ffmpeg <folder>.");
+        std::process::exit(2);
+    })
+}
+
+/// Drops repeated files, for example a video given by name together with its folder. Keeps the
+/// later entry: a scan knows the modification time, a name on the command line does not.
+fn dedupe_videos(videos: Vec<VideoFile>) -> Vec<VideoFile> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<VideoFile> = videos
+        .into_iter()
+        .rev()
+        .filter(|v| {
+            let absolute = std::path::absolute(&v.path).unwrap_or_else(|_| v.path.clone());
+            seen.insert(dsk_core::clean::deny::normalize_win_path_str(&absolute))
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 fn journal_path(args: &VideosArgs) -> PathBuf {
@@ -367,6 +388,17 @@ fn run_held(args: &VideosArgs) {
     let mut j = match ActionJournal::open_existing(&jp) {
         Ok(Some(j)) => j,
         Ok(None) => {
+            if args.json {
+                if args.purge {
+                    print_json(&PurgeReport {
+                        dry_run: !args.yes,
+                        ..Default::default()
+                    });
+                } else {
+                    print_json(&Vec::<HeldOriginal>::new());
+                }
+                return;
+            }
             println!("No held originals (no journal yet).");
             return;
         }
@@ -375,6 +407,7 @@ fn run_held(args: &VideosArgs) {
     if args.purge {
         if !args.yes {
             match purge_held_originals(&mut j, true) {
+                Ok(r) if args.json => print_json(&r),
                 Ok(r) => {
                     println!(
                         "Would permanently delete {} held originals ({}). Run again with --yes.",
@@ -466,7 +499,7 @@ pub fn run_videos(args: VideosArgs) {
                 dsk_core::video::INSTALL_HINT
             );
             if args.sample || args.compress {
-                std::process::exit(2);
+                require_engine(&engine);
             }
         }
     }
@@ -494,7 +527,7 @@ pub fn run_videos(args: VideosArgs) {
             eprintln!("--sample needs a video file: disksaver videos \"<file>\" --sample");
             std::process::exit(2);
         };
-        let e = engine.as_ref().unwrap();
+        let e = require_engine(&engine);
         eprintln!("Encoding a {:.0}s preview...", args.sample_secs);
         match sample_video(e, file, &opts, args.at, args.sample_secs, &cancel) {
             Ok(s) => {
@@ -595,6 +628,7 @@ pub fn run_videos(args: VideosArgs) {
     let journal = ActionJournal::open_existing(&journal_path(&args))
         .ok()
         .flatten();
+    let videos = dedupe_videos(videos);
     let total = videos.len();
     let progress = |done: usize, total: usize| {
         if done.is_multiple_of(10) || done == total {
@@ -656,12 +690,25 @@ pub fn run_videos(args: VideosArgs) {
         .take(args.top.unwrap_or(usize::MAX))
         .collect();
     if selected.is_empty() {
-        println!("Nothing to compress.");
+        if args.json {
+            print_json(&BatchReport::default());
+        } else {
+            println!("Nothing to compress.");
+        }
         return;
     }
     let total_bytes: u64 = selected.iter().map(|c| c.bytes).sum();
     let saving: u64 = selected.iter().map(|c| c.est_saving_bytes()).sum();
     let hours: f64 = selected.iter().map(|c| c.duration_secs()).sum::<f64>() / 3600.0;
+    if !args.yes && args.json {
+        print_json(&serde_json::json!({
+            "dry_run": true,
+            "videos": selected,
+            "total_bytes": total_bytes,
+            "est_saving_bytes": saving,
+        }));
+        return;
+    }
     if !args.yes {
         for c in &selected {
             println!(
@@ -690,7 +737,7 @@ pub fn run_videos(args: VideosArgs) {
         return;
     }
 
-    let e = engine.as_ref().unwrap();
+    let e = require_engine(&engine);
     let paths: Vec<PathBuf> = selected.iter().map(|c| c.path.clone()).collect();
     let deny = DenyContext::default();
     let json = args.json;
@@ -755,6 +802,22 @@ mod tests {
         assert_eq!(fmt_duration(42.4), "42s");
         assert_eq!(fmt_duration(1078.0), "17m58s");
         assert_eq!(fmt_duration(10_028.0), "2h47m");
+    }
+
+    #[test]
+    fn a_video_given_twice_is_handled_once() {
+        let video = |path: &str, mtime_min2000| VideoFile {
+            path: PathBuf::from(path),
+            bytes: 1,
+            mtime_min2000,
+        };
+        let videos = dedupe_videos(vec![
+            video(r"C:\v\a.mp4", 0),
+            video(r"C:\v\b.mp4", 5),
+            video(r"c:\V\.\A.mp4", 7),
+        ]);
+        let mtimes: Vec<u32> = videos.iter().map(|v| v.mtime_min2000).collect();
+        assert_eq!(mtimes, [5, 7]);
     }
 
     #[test]

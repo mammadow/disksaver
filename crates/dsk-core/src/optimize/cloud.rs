@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,11 +30,7 @@ pub fn find_hydrated_cloud_candidates(
     min_age_days: u32,
     min_bytes: u64,
 ) -> Vec<CloudDehydrateCandidate> {
-    let now_ft = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| 116_444_736_000_000_000u64.saturating_add(d.as_secs().saturating_mul(10_000_000)))
-        .unwrap_or(0);
-    let now_mins = crate::time::filetime_to_min2000(now_ft);
+    let now_mins = crate::time::current_min2000();
     let min_age_mins = min_age_days.saturating_mul(1440);
 
     let mut candidates = Vec::new();
@@ -103,6 +98,7 @@ mod tests {
     use super::*;
     use crate::index::{EntryBatch, IndexBuilder, NameArena, RawEntry};
     use crate::volume::VolumeInfo;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::tempdir;
 
     #[test]

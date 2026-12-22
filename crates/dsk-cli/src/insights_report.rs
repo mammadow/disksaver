@@ -8,6 +8,8 @@ use dsk_core::insights::{
 };
 use serde::Serialize;
 
+use crate::report::fmt_bytes;
+
 /// A duplicate group whose remediation failed as a whole (for example the keeper changed after
 /// the scan). Recorded instead of aborting the run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -61,25 +63,6 @@ where
         }
     }
     out
-}
-
-fn fmt_bytes(b: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let bf = b as f64;
-    if bf >= TIB {
-        format!("{:.2} TiB", bf / TIB)
-    } else if bf >= GIB {
-        format!("{:.2} GiB", bf / GIB)
-    } else if bf >= MIB {
-        format!("{:.1} MiB", bf / MIB)
-    } else if bf >= KIB {
-        format!("{:.1} KiB", bf / KIB)
-    } else {
-        format!("{b} B")
-    }
 }
 
 pub fn print_dupes_human(

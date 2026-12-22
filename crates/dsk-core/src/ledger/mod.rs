@@ -1120,7 +1120,6 @@ impl<'a> LedgerBuilder<'a> {
             let p = &self.pending[i];
             let slot = resolved.len() as u32;
             let decision = p.opp.lane == Lane::Decision;
-            let lanes: Vec<Lane> = resolved.iter().map(|o| o.lane).collect();
             let unowned = match self.index {
                 Some(ix) if !p.claims.is_empty() => claim_subtrees(
                     ix,
@@ -1129,7 +1128,12 @@ impl<'a> LedgerBuilder<'a> {
                     slot,
                     // A decision still counts bytes that are only compressed (uninstalling frees
                     // them too); bytes another deletion or decision owns are not counted twice.
-                    &|owner: u32| decision && lanes.get(owner as usize) == Some(&Lane::Invisible),
+                    &|owner: u32| {
+                        decision
+                            && resolved
+                                .get(owner as usize)
+                                .is_some_and(|o| o.lane == Lane::Invisible)
+                    },
                 ),
                 _ => 0,
             };

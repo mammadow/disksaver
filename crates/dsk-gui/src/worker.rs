@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dsk_core::clean::{RelocationRecord, RuleTier};
@@ -259,45 +260,6 @@ impl WorkerJob {
     }
 }
 
-/// Installed app and game folders for the hunt (same filter as the CLI).
-fn hunt_installed_roots(
-    index: &dsk_core::Index,
-    assembled: &dsk_core::ledger::assemble::Assembled,
-) -> Vec<dsk_core::hunt::InstalledRoot> {
-    let norm = dsk_core::clean::deny::normalize_win_path_str;
-    let pf = norm(&dsk_core::win::volume::program_files_dir());
-    let pf86 = norm(&dsk_core::win::volume::program_files_x86_dir());
-    let home = std::env::var_os("USERPROFILE").map(|h| norm(std::path::Path::new(&h)));
-    let mut out = Vec::new();
-    for app in dsk_core::win::prefetch::enumerate_installed_apps() {
-        let Some(loc) = app.install_location else {
-            continue;
-        };
-        let n = norm(&loc);
-        if loc.components().count() < 3
-            || n == pf
-            || n == pf86
-            || home.as_deref() == Some(n.as_str())
-            || index.find_by_path(&loc).is_none()
-        {
-            continue;
-        }
-        out.push(dsk_core::hunt::InstalledRoot {
-            path: loc,
-            name: app.name,
-            store: None,
-        });
-    }
-    for g in &assembled.insights.gaming.games {
-        out.push(dsk_core::hunt::InstalledRoot {
-            path: g.install_path.clone(),
-            name: g.title.clone(),
-            store: Some(g.store.display_name().to_string()),
-        });
-    }
-    out
-}
-
 /// Video compressor progress (P9.11).
 #[derive(Clone, Debug, PartialEq)]
 pub enum VideosProgress {
@@ -512,10 +474,25 @@ impl WorkerHandle {
         let handle = std::thread::Builder::new()
             .name(format!("dsk-worker-{lane:?}-{job_id}"))
             .spawn(move || {
-                run_job(job_id, lane, job, cancel, tx);
+                report_panics(job_id, lane, &tx, || {
+                    run_job(job_id, lane, job, cancel, tx.clone());
+                });
             });
 
-        self.lanes[lane_idx].active_thread = handle.ok();
+        self.lanes[lane_idx].active_thread = match handle {
+            Ok(thread) => Some(thread),
+            Err(e) => {
+                let _ = self.tx_msg.send(WorkerMessage {
+                    job_id,
+                    lane,
+                    event: WorkerEvent::JobError {
+                        lane,
+                        message: format!("could not start a background thread: {e}"),
+                    },
+                });
+                None
+            }
+        };
         job_id
     }
 
@@ -552,10 +529,45 @@ impl WorkerHandle {
     }
 }
 
+/// How long closing the window waits for a cancelled job that changes files.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 impl Drop for WorkerHandle {
+    /// Cancels everything, then gives jobs that change files a moment to stop cleanly: undo a
+    /// half-finished move, or end `ffmpeg`, which would otherwise keep encoding on its own.
     fn drop(&mut self) {
         self.cancel_all();
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        for lane in [JobLane::Heavy, JobLane::Videos] {
+            if let Some(thread) = &self.lanes[lane as usize].active_thread {
+                while !thread.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
+}
+
+/// Runs `work` and turns a panic into a [`WorkerEvent::JobError`]. Without it the lane would look
+/// busy forever.
+fn report_panics(job_id: u64, lane: JobLane, tx: &Sender<WorkerMessage>, work: impl FnOnce()) {
+    // The job owns its inputs and only talks through the channel, so no broken state survives.
+    let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) else {
+        return;
+    };
+    let reason = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_string());
+    let _ = tx.send(WorkerMessage {
+        job_id,
+        lane,
+        event: WorkerEvent::JobError {
+            lane,
+            message: format!("internal error, the task was stopped: {reason}"),
+        },
+    });
 }
 
 fn extract_volume_root(path: &Path, default_root: &str) -> String {
@@ -1117,9 +1129,8 @@ fn run_job(
         } => {
             let actual_db_path = db_path.unwrap_or_else(GrowthDb::default_path);
             let vol_key = GrowthDb::normalize_volume_key(&volume_root);
-            let now = GrowthDb::now_unix();
             match GrowthDb::open_existing(&actual_db_path) {
-                Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, now, 15) {
+                Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, 15) {
                     Ok(rep) => {
                         let _ = tx.send(WorkerMessage {
                             job_id,
@@ -1734,7 +1745,8 @@ fn run_job(
                     let mut ctx =
                         dsk_core::hunt::HuntContext::new(dsk_core::clean::DenyContext::default());
                     ctx.ledger = Some(&assembled.ledger);
-                    ctx.installed = hunt_installed_roots(index, &assembled);
+                    ctx.installed =
+                        dsk_core::hunt::installed_roots(index, Some(&assembled.insights.gaming));
                     ctx.ignore =
                         dsk_core::hunt::load_ignore_list(&dsk_core::hunt::default_ignore_path());
                     ctx.skipped_dirs = scan_report.skipped;
@@ -1921,7 +1933,23 @@ fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn a_panicking_job_reports_an_error() {
+        let (tx, rx) = unbounded();
+        report_panics(7, JobLane::Heavy, &tx, || panic!("bad {}", "index"));
+        let msg = rx.try_recv().expect("an event");
+        assert_eq!(msg.job_id, 7);
+        match msg.event {
+            WorkerEvent::JobError {
+                lane: JobLane::Heavy,
+                message,
+            } => assert!(message.contains("bad index"), "{message}"),
+            other => panic!("unexpected event {other:?}"),
+        }
+        report_panics(8, JobLane::Heavy, &tx, || {});
+        assert!(rx.try_recv().is_err(), "a normal finish adds no event");
+    }
 
     #[test]
     fn worker_handle_lifecycle_and_stale_event_discard() {

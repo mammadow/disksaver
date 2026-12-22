@@ -1479,9 +1479,9 @@ fn run_optimize(args: OptimizeArgs) {
                                     print_json(&p);
                                 } else {
                                     println!(
-                                        "[WOF Preview] Estimated savings: {:.1}% (~{} bytes), Recommended: {}",
+                                        "[WOF Preview] Estimated savings: {:.1}% (~{}), Recommended: {}",
                                         p.estimated_savings_pct,
-                                        p.estimated_savings_bytes(),
+                                        report::fmt_bytes(p.estimated_savings_bytes()),
                                         p.recommended
                                     );
                                     if let Some(r) = p.skip_reason {
@@ -1532,7 +1532,10 @@ fn run_optimize(args: OptimizeArgs) {
                             eprintln!("Error compressing through the elevated helper: {e}");
                             std::process::exit(1);
                         }
-                        None => unreachable!("use_helper is set and the shell is not elevated"),
+                        None => {
+                            eprintln!("Error: the elevated helper was not used");
+                            std::process::exit(1);
+                        }
                     }
                     return;
                 }
@@ -1652,17 +1655,24 @@ fn run_optimize(args: OptimizeArgs) {
                     println!("[System Storage Tunables]");
                     if let Some(b) = status.hiberfil_bytes {
                         println!(
-                            "  Hiberfile: {} bytes (Battery present: {})",
-                            b, status.is_laptop_battery_present
+                            "  Hiberfile: {} (Battery present: {})",
+                            report::fmt_bytes(b),
+                            if status.is_laptop_battery_present {
+                                "yes"
+                            } else {
+                                "no"
+                            }
                         );
                     } else {
                         println!("  Hiberfile: Disabled");
                     }
                     if let Some(used) = status.vss_used_bytes {
                         println!(
-                            "  VSS Shadows: Used {} bytes, Max cap {} bytes",
-                            used,
-                            status.vss_max_bytes.unwrap_or(0)
+                            "  VSS Shadows: Used {}, Max cap {}",
+                            report::fmt_bytes(used),
+                            status
+                                .vss_max_bytes
+                                .map_or_else(|| "not set".to_string(), report::fmt_bytes)
                         );
                     }
                     if let Some(res) = status.reserved_storage_enabled {
@@ -1672,7 +1682,7 @@ fn run_optimize(args: OptimizeArgs) {
                         );
                     }
                     if status.servicing_busy {
-                        println!("  Note: Windows servicing lock is active");
+                        println!("  Note: an update is being installed or a restart is pending");
                     }
                 }
                 return;
@@ -1771,9 +1781,9 @@ fn run_optimize(args: OptimizeArgs) {
                     );
                 } else {
                     println!(
-                        "[Cloud Dehydration] Succeeded for {}: reclaimed {} bytes (dry_run: {})",
+                        "[Cloud Dehydration] Succeeded for {}: reclaimed {} (dry_run: {})",
                         path.display(),
-                        freed,
+                        report::fmt_bytes(freed),
                         dry_run
                     );
                 }
@@ -1806,9 +1816,9 @@ fn run_optimize(args: OptimizeArgs) {
                         print_json(&rep);
                     } else {
                         println!(
-                            "[Relocate] Successfully relocated {} files ({} bytes) to {}",
+                            "[Relocate] Successfully relocated {} files ({}) to {}",
                             rep.file_count,
-                            rep.bytes_moved,
+                            report::fmt_bytes(rep.bytes_moved),
                             rep.target_path.display()
                         );
                         println!("  Relocation ID: {}", rep.relocation_id);
@@ -1844,9 +1854,9 @@ fn run_optimize(args: OptimizeArgs) {
                         print_json(&rep);
                     } else {
                         println!(
-                            "[Undo Relocate] Successfully restored {} files ({} bytes) back to {}",
+                            "[Undo Relocate] Successfully restored {} files ({}) back to {}",
                             rep.file_count,
-                            rep.bytes_moved,
+                            report::fmt_bytes(rep.bytes_moved),
                             rep.source_path.display()
                         );
                         if let Some(w) = &rep.warning {
@@ -2094,10 +2104,9 @@ fn run_growth(args: GrowthArgs) {
         .unwrap_or_else(|| dsk_core::GrowthDb::normalize_volume_key(&target.to_string_lossy()));
     let window: dsk_core::GrowthWindow = args.window.into();
     let db_path = args.db.unwrap_or_else(dsk_core::GrowthDb::default_path);
-    let now = dsk_core::GrowthDb::now_unix();
 
     let report = match dsk_core::GrowthDb::open_existing(&db_path) {
-        Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, now, args.top) {
+        Ok(Some(db)) => match db.compute_growth_since(&vol_key, window, args.top) {
             Ok(rep) => rep,
             Err(e) => {
                 eprintln!("error computing growth report: {e}");
@@ -2134,17 +2143,19 @@ fn run_growth(args: GrowthArgs) {
     }
 
     println!(
-        "Growth report for {} (window: {}, volume delta: {:+} B):",
-        report.volume, report.window, report.volume_delta_bytes
+        "Growth report for {} (window: {}, volume delta: {}):",
+        report.volume,
+        report.window,
+        report::fmt_bytes_signed(report.volume_delta_bytes)
     );
     if !report.runaways.is_empty() {
         println!("\nRunaway growth alerts (>= 5 GiB/day):");
         for r in &report.runaways {
             println!(
-                "  [RUNAWAY] {}  +{}/day (+{} B, now {} B)",
-                r.path,
+                "  [RUNAWAY] {}  +{}/day ({}, now {})",
+                report::display_path(&r.path),
                 report::fmt_bytes(r.rate_bytes_per_day.max(0) as u64),
-                r.delta_bytes,
+                report::fmt_bytes_signed(r.delta_bytes),
                 report::fmt_bytes(r.current_bytes)
             );
         }
@@ -2158,7 +2169,7 @@ fn run_growth(args: GrowthArgs) {
             println!(
                 "  {:>2}. {:<50} +{} ({}/day, now {}){}",
                 i + 1,
-                e.path,
+                report::display_path(&e.path),
                 report::fmt_bytes(e.delta_bytes.max(0) as u64),
                 report::fmt_bytes(e.rate_bytes_per_day.max(0) as u64),
                 report::fmt_bytes(e.current_bytes),

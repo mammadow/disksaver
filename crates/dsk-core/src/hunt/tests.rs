@@ -387,3 +387,16 @@ fn ignore_list_roundtrip() {
         vec![PathBuf::from(r"C:\Keep\This")]
     );
 }
+
+#[test]
+fn adding_to_the_ignore_list_keeps_comments_and_unfinished_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hunt-ignore.txt");
+    std::fs::write(&file, "# my projects\nC:\\One").unwrap();
+    add_to_ignore_list(&file, Path::new(r"C:\Two")).unwrap();
+    add_to_ignore_list(&file, Path::new(r"C:\Three")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# my projects\nC:\\One\nC:\\Two\nC:\\Three\n"
+    );
+}

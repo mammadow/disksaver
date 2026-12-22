@@ -10,10 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::{Index, NodeFlags, ROOT};
 
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v", "ts", "mts", "flv",
-];
-
 /// Target bitrate the size estimate assumes after a re-encode (good-quality 1080p HEVC/AV1).
 pub const REENCODE_TARGET_MBPS: f64 = 10.0;
 
@@ -92,11 +88,7 @@ pub fn scan_recordings(
             if bytes < min_bytes {
                 continue;
             }
-            let name = index.name(c).to_ascii_lowercase();
-            let is_video = name
-                .rsplit_once('.')
-                .is_some_and(|(_, e)| VIDEO_EXTS.contains(&e));
-            if !is_video {
+            if !crate::video::is_video_name(&index.name(c)) {
                 continue;
             }
             let path = index.path(c);

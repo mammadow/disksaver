@@ -89,8 +89,8 @@ category = "dev"
 tier = "safe"
 regenerable = true
 paths = ["%LOCALAPPDATA%\\NuGet\\v3-cache"]
-explain = "Clears NuGet v3 HTTP response cache via dotnet nuget locals"
-method = { kind = "command", program = "dotnet", args = ["nuget", "locals", "all", "--clear"], fallback_delete_contents = true, timeout_secs = 60 }
+explain = "Clears the NuGet HTTP response cache via dotnet nuget locals; restored packages stay"
+method = { kind = "command", program = "dotnet", args = ["nuget", "locals", "http-cache", "--clear"], fallback_delete_contents = true, timeout_secs = 60 }
 
 [[rule]]
 id = "dev.winget.diag"

@@ -209,6 +209,44 @@ pub struct InstalledRoot {
     pub store: Option<String>,
 }
 
+/// Install folders of apps and games present in `index`. Leaves out drive roots, Program Files
+/// itself, and the user profile, which some uninstall entries point at.
+pub fn installed_roots(
+    index: &Index,
+    gaming: Option<&crate::insights::GamingLibraryReport>,
+) -> Vec<InstalledRoot> {
+    use crate::clean::deny::normalize_win_path_str as norm;
+    use crate::win::volume::{program_files_dir, program_files_x86_dir};
+
+    let shared: Vec<String> = [program_files_dir(), program_files_x86_dir()]
+        .into_iter()
+        .chain(std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .map(|p| norm(&p))
+        .collect();
+    let apps = crate::win::prefetch::enumerate_installed_apps()
+        .into_iter()
+        .filter_map(|app| Some((app.install_location?, app.name)))
+        .filter(|(loc, _)| {
+            loc.components().count() >= 3
+                && !shared.contains(&norm(loc))
+                && index.find_by_path(loc).is_some()
+        })
+        .map(|(path, name)| InstalledRoot {
+            path,
+            name,
+            store: None,
+        });
+    let games = gaming
+        .into_iter()
+        .flat_map(|g| &g.games)
+        .map(|g| InstalledRoot {
+            path: g.install_path.clone(),
+            name: g.title.clone(),
+            store: Some(g.store.display_name().to_string()),
+        });
+    apps.chain(games).collect()
+}
+
 /// Inputs beyond the index.
 pub struct HuntContext<'a> {
     pub ledger: Option<&'a Ledger>,
@@ -413,7 +451,7 @@ pub fn classify(index: &Index, ctx: &HuntContext<'_>, opts: &HuntOptions) -> Hun
 
     let mut dir_slot = vec![u32::MAX; n];
     let mut dirs: Vec<DirAgg> = Vec::new();
-    let mut depth = vec![0u16; 0];
+    let mut depth: Vec<u16> = Vec::new();
     for &node in &order {
         if index.flags(node).contains(NodeFlags::DIR) {
             dir_slot[node as usize] = dirs.len() as u32;
@@ -773,7 +811,7 @@ pub fn run_hunt(index: &Index, ctx: &HuntContext<'_>, opts: &HuntOptions) -> Hun
     }
 
     let swarms = if opts.many {
-        find_swarms(index, ctx, &cls, opts, now)
+        find_swarms(index, &cls, opts, now)
     } else {
         Vec::new()
     };
@@ -1044,7 +1082,6 @@ fn dominant(bytes_by_verdict: &[u64; 6]) -> Verdict {
 
 fn find_swarms(
     index: &Index,
-    ctx: &HuntContext<'_>,
     cls: &HuntClassification,
     opts: &HuntOptions,
     now: u32,
@@ -1291,7 +1328,6 @@ fn find_swarms(
     hot.truncate(10);
     out.extend(hot);
 
-    let _ = ctx;
     out
 }
 
@@ -1374,22 +1410,29 @@ pub fn load_ignore_list(path: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Appends `entry` to the ignore list unless already present.
+/// Appends `entry` to the ignore list unless already present. Comments and hand-made edits in
+/// the file stay as they are.
 pub fn add_to_ignore_list(path: &Path, entry: &Path) -> std::io::Result<()> {
-    let mut list = load_ignore_list(path);
+    use std::io::Write;
+
     let norm = crate::clean::deny::normalize_win_path_str(entry);
-    if list
+    if load_ignore_list(path)
         .iter()
         .any(|p| crate::clean::deny::normalize_win_path_str(p) == norm)
     {
         return Ok(());
     }
-    list.push(entry.to_path_buf());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
-    std::fs::write(path, body)
+    let ends_mid_line =
+        std::fs::read(path).is_ok_and(|b| b.last().is_some_and(|&last| last != b'\n'));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let separator = if ends_mid_line { "\n" } else { "" };
+    file.write_all(format!("{separator}{}\n", entry.display()).as_bytes())
 }
 
 #[cfg(test)]

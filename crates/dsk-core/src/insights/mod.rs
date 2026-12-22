@@ -3,12 +3,9 @@
 //! Actionable storage insights engines: project artifacts, AI models, duplicate finder,
 //! gaming stores, orphaned app data, and cold file/program scoring.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::{Deserialize, Serialize};
 
 use crate::index::Index;
-use crate::time::filetime_to_min2000;
 
 pub mod ai_models;
 pub mod cold;
@@ -41,13 +38,7 @@ pub use projects::{
     ProjectArtifactCandidate, ProjectEcosystem, ProjectScanReport, scan_project_artifacts,
 };
 
-pub(crate) fn current_min2000() -> u32 {
-    let now_ft = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| 116_444_736_000_000_000u64.saturating_add(d.as_secs().saturating_mul(10_000_000)))
-        .unwrap_or(0);
-    filetime_to_min2000(now_ft)
-}
+pub(crate) use crate::time::current_min2000;
 
 /// Configuration thresholds for the unified non-hashing insights pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

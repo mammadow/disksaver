@@ -19,7 +19,7 @@ use crate::clean::journal::{ActionJournal, JournalEntryRecord, JournalRunRecord}
 use crate::clean::plan::{CleanPlan, PlannedRule, SkippedRule};
 use crate::clean::rules::{RuleMethod, RuleTier};
 use crate::error::{DskError, Result};
-use crate::time::filetime_to_min2000;
+use crate::time::current_min2000;
 use crate::win::cleaner::{DeleteOutcomeKind, safe_clean_root};
 use crate::win::os_handlers::{estimate_os_handler, purge_os_handler, run_clean_command};
 use crate::win::pipe::PipeClientImpersonator;
@@ -807,13 +807,7 @@ pub fn execute_plan_with_impersonation(
     let before_free_bytes = before_free_opt.unwrap_or(0);
 
     // 3. Compute current timestamp in min2000 for age checks.
-    let ft = match now.duration_since(UNIX_EPOCH) {
-        Ok(d) => 116_444_736_000_000_000u64
-            .saturating_add(d.as_secs().saturating_mul(10_000_000))
-            .saturating_add((d.subsec_nanos() / 100) as u64),
-        Err(_) => 0,
-    };
-    let now_min2000 = filetime_to_min2000(ft);
+    let now_min2000 = current_min2000();
 
     let mut journal_entries = Vec::new();
     let mut rule_summaries = Vec::with_capacity(active_plan.rules.len());
