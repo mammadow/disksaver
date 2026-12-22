@@ -9,12 +9,14 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::ERROR_ELEVATION_REQUIRED;
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, PCWSTR};
 
 use crate::error::{DskError, Result};
 use crate::win::prefetch::{enum_subkey_names, open_reg_key_read, read_reg_string};
-use crate::win::util::to_wide;
+use crate::win::util::{shell_execute, to_wide};
 
 // ---------------------------------------------------------------------------------------------
 // Uninstallers
@@ -117,11 +119,18 @@ pub fn launch_uninstaller(cmd: &UninstallCommand) -> Result<()> {
         )));
     }
     // CREATE_NO_WINDOW only suppresses a console; GUI uninstallers still show their windows.
-    crate::win::process::hidden_command(&cmd.program)
+    match crate::win::process::hidden_command(&cmd.program)
         .raw_arg(&cmd.args)
         .spawn()
-        .map(|_| ())
-        .map_err(DskError::Io)
+    {
+        Ok(_) => Ok(()),
+        // Most machine-wide uninstallers must run as administrator, and only the shell can show
+        // the UAC prompt for them.
+        Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32) => {
+            shell_execute(None, &cmd.program, &cmd.args, SW_SHOWNORMAL).map(|_| ())
+        }
+        Err(e) => Err(DskError::Io(e)),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

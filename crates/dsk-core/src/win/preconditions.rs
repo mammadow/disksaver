@@ -245,7 +245,7 @@ fn lock_probe_files(path: &Path) -> Vec<PathBuf> {
 ///
 /// The Restart Manager only accepts files (a registered directory never reports anyone), so a
 /// directory is probed through the files it contains. A directory with more than
-/// [`MAX_LOCK_PROBE_FILES`] files is sampled: an empty result is a hint, not a guarantee.
+/// 2000 files is sampled: an empty result is a hint, not a guarantee.
 pub fn find_locking_processes(path: &Path) -> Vec<String> {
     let probe = lock_probe_files(path);
     if probe.is_empty() {
@@ -279,7 +279,7 @@ pub fn find_locking_processes(path: &Path) -> Vec<String> {
 
     // Call RmGetList in a loop to handle ERROR_MORE_DATA
     for _ in 0..4 {
-        let ptr = (!proc_info.is_empty()).then(|| proc_info.as_mut_ptr());
+        let ptr = (!proc_info.is_empty()).then_some(proc_info.as_mut_ptr());
 
         let res = unsafe {
             RmGetList(

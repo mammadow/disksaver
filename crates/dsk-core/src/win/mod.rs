@@ -6,6 +6,7 @@ pub mod decisions;
 pub mod dir_scanner;
 pub mod fileinfo;
 pub mod install;
+pub mod job;
 pub mod junction;
 pub mod os_handlers;
 pub mod pipe;

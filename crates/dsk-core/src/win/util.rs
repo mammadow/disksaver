@@ -4,12 +4,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, HANDLE, INVALID_HANDLE_VALUE,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, WIN32_ERROR,
 };
 use windows::Win32::System::Com::{
     COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Registry::{HKEY, RegCloseKey};
+use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
+use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
 
@@ -147,6 +152,49 @@ impl Drop for ComApartmentGuard {
             }
         }
     }
+}
+
+/// Starts `file` through the shell, which can ask for administrator rights (`CreateProcess`
+/// cannot). `verb` is `Some("runas")` to always elevate, or `None` for the program's own
+/// manifest to decide. Declining the UAC prompt is [`DskError::Cancelled`].
+///
+/// Returns the process id, or `None` when Windows reports no new process.
+pub(crate) fn shell_execute(
+    verb: Option<&str>,
+    file: &Path,
+    params: &str,
+    show: SHOW_WINDOW_CMD,
+) -> Result<Option<u32>> {
+    let verb_w = verb.map(to_wide);
+    let file_w: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_w = to_wide(params);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: core::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: show.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` and every string it points to outlive the call.
+    if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+        let code = WIN32_ERROR::from_error(&e).unwrap_or(WIN32_ERROR(e.code().0 as u32));
+        return Err(if code == ERROR_CANCELLED || code == ERROR_ACCESS_DENIED {
+            DskError::Cancelled
+        } else {
+            win32_err("ShellExecuteExW", code.0)
+        });
+    }
+    if info.hProcess.is_invalid() {
+        return Ok(None);
+    }
+    let process = HandleGuard(info.hProcess);
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS makes hProcess a valid handle owned by us.
+    Ok(Some(unsafe { GetProcessId(process.0) }))
 }
 
 #[cfg(test)]
