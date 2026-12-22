@@ -16,9 +16,12 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      # Both are needed to sign the build record of the archive.
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,12 +72,32 @@ jobs:
             throw "disksaver-tray.exe working set $($rep.peak_working_set_bytes) exceeded 20 MiB"
           }
 
+      - name: Take release notes from the changelog
+        shell: pwsh
+        run: .\scripts\release-notes.ps1 -OutFile target\dist\RELEASE_NOTES.md
+
+      - name: Keep the archive of a test run
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v7
+        with:
+          name: disksaver-test-build
+          path: target/dist/
+          retention-days: 7
+
+      # Pinned: the next two steps can write to the repository. Dependabot keeps them current.
+      - name: Sign the build record
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/dist/*.zip
+
       - name: Publish GitHub Release artifacts
         if: startsWith(github.ref, 'refs/tags/v')
-        # Pinned: this step can write to the repository. Dependabot keeps it current.
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          generate_release_notes: true
+          name: DiskSaver ${{ github.ref_name }}
+          body_path: target/dist/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
           files: |
             target/dist/*.zip
             target/dist/SHA256SUMS.txt

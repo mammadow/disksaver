@@ -6,10 +6,34 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+This version fixes several ways to lose data and closes gaps around the administrator helper.
+Everyone on 0.1.0 should update.
+
+### Added
+
+- All four programs have an icon and version details in Explorer, Task Manager, and the
+  administrator prompt. The tray agent shows the DiskSaver icon.
+- Release archives come with a signed record of the GitHub build that made them. Check it with
+  `gh attestation verify`.
+
+### Changed
+
+- Stopping an elevated scan or cleanup, or closing the window that started it, now stops the
+  administrator helper too.
+- Pressing `Ctrl+C` twice exits at once with code 130.
+- `disksaver-tray --budget` refuses units other than GiB (`50TB` used to mean 50 GiB).
+- Error messages include the explanation from Windows.
+
 ### Fixed
 
 Data safety:
 
+- Cleanup never deletes files that belong to OneDrive or another cloud provider, also when they are
+  fully downloaded, because that would delete the cloud copy too.
+- Desktop, Documents, Pictures, Music, Videos, and Windows folders stay protected when they were
+  moved to another place or when a path is written in an unusual form.
 - Moving a folder to another drive (`optimize relocate`) no longer loses files saved while the
   copy was running. The original is compared again once no program can write to it, and the move is
   rolled back if anything changed. `undo-relocate` has the same protection.
@@ -25,7 +49,7 @@ Data safety:
 
 Crashes and wrong results:
 
-- Looking up a path with non-ASCII letters (for example `C:\əlnur`) could crash the app.
+- Looking up a path with non-ASCII letters (for example `C:\şəkil`) could crash the app.
 - `optimize vhdx` compacts a virtual disk before making it sparse; Windows refuses the other order.
 - ReFS duplicate cloning works for files over 4 GiB and keeps timestamps and attributes.
 - Cold-app detection recognizes programs in the Windows run history (BAM, UserAssist) by folder and
@@ -40,14 +64,17 @@ Crashes and wrong results:
 
 App and tray:
 
+- The Explore tab shows the treemap and the folder tree. Its top bar used to fill the whole
+  page, and so did error messages.
 - A failed background task in the desktop app reports an error; its tab no longer stays busy.
   Closing the window waits briefly for file operations to stop cleanly.
 - The tray icon comes back after Explorer restarts, only one tray agent runs at a time, and its
   menu stays responsive while folders are measured.
-- `disksaver-tray --budget` refuses units other than GiB (`50TB` used to mean 50 GiB).
 
 ### Security
 
+- Updated `serde_json` and `url` to versions without known vulnerabilities. Crafted JSON could crash
+  a program that read it.
 - The CLI and the desktop app talk only to a helper pipe created by an elevated process.
 - Cleanup tools are never looked up through empty or relative `PATH` entries.
 - A cleanup tool that is stopped takes the processes it started with it.
@@ -58,5 +85,6 @@ App and tray:
 First public release: `$MFT` and Win32 scanners, reclaim ledger, safe cleanup with audit journal,
 storage optimizers, insights, video compressor, desktop app, elevated helper, and tray agent.
 
-[Unreleased]: https://github.com/mammadow/disksaver/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mammadow/disksaver/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mammadow/disksaver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mammadow/disksaver/releases/tag/v0.1.0
