@@ -1,0 +1,51 @@
+name: Bug report
+description: Something does not work, or DiskSaver reports wrong numbers
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Logs and screenshots can contain your user name and folder names. Remove what you do not want to publish.
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - Command line (disksaver.exe)
+        - Desktop app (disksaver-gui.exe)
+        - Tray agent (disksaver-tray.exe)
+        - Elevated helper (dsk-helper.exe)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. For the command line, include the command and its output.
+    validations:
+      required: true
+  - type: dropdown
+    id: data
+    attributes:
+      label: Did any file go missing or change unexpectedly?
+      options:
+        - "No"
+        - "Yes"
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DiskSaver version
+      description: The output of `disksaver --version`
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: The output of `winver`, and the file system of the drive if it is not NTFS
+    validations:
+      required: true
