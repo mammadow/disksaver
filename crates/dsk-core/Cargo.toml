@@ -9,7 +9,7 @@ rust-version.workspace = true
 description = "Core Windows NTFS/Win32 disk analysis, TOCTOU-safe cleanup, reclaim ledger, optimizer, and verified video compression library"
 
 [dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -42,7 +42,7 @@ windows = { version = "0.62", features = [
     "Win32_System_JobObjects",
     "Win32_Graphics_Gdi",
 ] }
-windows-core = "0.62"
+windows-core = "0.101"
 blake3 = { version = "1.6", features = ["rayon"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rayon = "1.10"

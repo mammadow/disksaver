@@ -158,7 +158,7 @@ pub fn volume_info(root: &str) -> Result<VolumeInfo> {
                     && bytes_returned as usize
                         >= core::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()
                 {
-                    Some(desc.IncursSeekPenalty)
+                    Some(desc.IncursSeekPenalty != 0)
                 } else {
                     None
                 }

@@ -255,7 +255,7 @@ fn stat_file_by_frn(vol_handle: HANDLE, frn: u64, cluster_size: u32) -> FrnStat 
         return FrnStat::Unreadable;
     }
 
-    let is_dir = std_info.Directory;
+    let is_dir = std_info.Directory != 0;
     let logical = if is_dir {
         0
     } else {
