@@ -343,7 +343,9 @@ pub fn render(
             filter_changed = true;
         }
 
-        ui_kit::inline_divider(ui, tokens);
+        // Room for the label and the list, which stay on the same line.
+        const SORT_WIDTH: f32 = 170.0;
+        ui_kit::start_group(ui, SORT_WIDTH, tokens);
         ui.label(
             RichText::new("Sort:")
                 .size(11.5)
@@ -1053,10 +1055,30 @@ pub fn render(
                                 let zoom_eff =
                                     state.ledger.effective_bytes(&report.index, zoom_root_id);
 
+                                // In a narrow card the bars go first, then the file counts, which
+                                // are also in the tooltip. A long extension gets what is left.
+                                const DOT: f32 = 16.0;
+                                const SIZE: f32 = 74.0;
+                                const FILES: f32 = 54.0;
+                                const PERCENT: f32 = 40.0;
+                                const BAR: f32 = 50.0;
+                                let card_width = ui.available_width();
+                                let show_bars = card_width >= 330.0;
+                                let show_files = card_width >= 270.0;
+                                let gap = if show_bars { 10.0 } else { 8.0 };
+                                let mut other_columns = DOT + SIZE + gap + PERCENT + gap;
+                                if show_files {
+                                    other_columns += FILES + gap;
+                                }
+                                if show_bars {
+                                    other_columns += BAR;
+                                }
+                                let ext_width = (card_width - other_columns).max(60.0);
+
                                 egui::Grid::new("ext_breakdown_grid")
                                     .striped(true)
-                                    .min_col_width(48.0)
-                                    .spacing([10.0, 5.0])
+                                    .min_col_width(if show_bars { 48.0 } else { 36.0 })
+                                    .spacing([gap, 5.0])
                                     .show(ui, |ui| {
                                         ui.strong(
                                             RichText::new("Ext")
@@ -1068,11 +1090,13 @@ pub fn render(
                                                 .size(11.5)
                                                 .color(tokens.text_secondary),
                                         );
-                                        ui.strong(
-                                            RichText::new("Files")
-                                                .size(11.5)
-                                                .color(tokens.text_secondary),
-                                        );
+                                        if show_files {
+                                            ui.strong(
+                                                RichText::new("Files")
+                                                    .size(11.5)
+                                                    .color(tokens.text_secondary),
+                                            );
+                                        }
                                         ui.strong(
                                             RichText::new("Share")
                                                 .size(11.5)
@@ -1116,11 +1140,19 @@ pub fn render(
                                                     RichText::new(&ext_label)
                                                         .color(tokens.text_primary)
                                                 };
+                                                ui.set_max_width(ext_width);
                                                 if ui
-                                                    .selectable_label(
-                                                        is_active_filter,
-                                                        label_widget,
+                                                    .add(
+                                                        egui::Button::selectable(
+                                                            is_active_filter,
+                                                            label_widget,
+                                                        )
+                                                        .truncate(),
                                                     )
+                                                    .on_hover_text(format!(
+                                                        "{ext_label}: {} files",
+                                                        fmt_count(*count as u64)
+                                                    ))
                                                     .clicked()
                                                 {
                                                     action_ext_click = Some(ext.clone());
@@ -1133,11 +1165,13 @@ pub fn render(
                                                     .strong()
                                                     .size(12.0),
                                             );
-                                            ui.label(
-                                                RichText::new(fmt_count(*count as u64))
-                                                    .size(11.5)
-                                                    .color(tokens.text_secondary),
-                                            );
+                                            if show_files {
+                                                ui.label(
+                                                    RichText::new(fmt_count(*count as u64))
+                                                        .size(11.5)
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            }
 
                                             let pct = if zoom_eff > 0 {
                                                 (*bytes as f32 / zoom_eff as f32).clamp(0.0, 1.0)
@@ -1145,17 +1179,19 @@ pub fn render(
                                                 0.0
                                             };
                                             ui.horizontal(|ui| {
-                                                let (bar_r, _) = ui.allocate_exact_size(
-                                                    Vec2::new(42.0, 6.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui_kit::inline_ratio_bar(
-                                                    ui.painter(),
-                                                    bar_r,
-                                                    pct,
-                                                    dot_col,
-                                                    tokens,
-                                                );
+                                                if show_bars {
+                                                    let (bar_r, _) = ui.allocate_exact_size(
+                                                        Vec2::new(42.0, 6.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui_kit::inline_ratio_bar(
+                                                        ui.painter(),
+                                                        bar_r,
+                                                        pct,
+                                                        dot_col,
+                                                        tokens,
+                                                    );
+                                                }
                                                 ui.label(
                                                     RichText::new(format!("{:.1}%", pct * 100.0))
                                                         .size(11.0)

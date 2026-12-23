@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use eframe::egui::{self, Align, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Vec2};
+use dsk_core::{JournalEntryRecord, JournalRunRecord};
+use eframe::egui::{self, Align, CornerRadius, RichText, ScrollArea, Sense, Vec2};
 
 use crate::app_state::AppState;
 use crate::theme::{ThemeTokens, fmt_bytes, fmt_count, fmt_unix_timestamp};
@@ -19,11 +20,7 @@ pub struct HistoryViewState {
 }
 
 impl HistoryViewState {
-    fn filtered_indices(
-        &mut self,
-        run_id: &str,
-        entries: &[dsk_core::JournalEntryRecord],
-    ) -> &[usize] {
+    fn filtered_indices(&mut self, run_id: &str, entries: &[JournalEntryRecord]) -> &[usize] {
         let q = self.search_query.trim().to_lowercase();
         let fresh = self
             .filter_cache
@@ -50,9 +47,202 @@ impl HistoryViewState {
     }
 }
 
-/// First 8 characters of a run id (char-boundary safe).
+/// The part of a run id that tells runs apart: the last 8 characters of the time in it.
+///
+/// Run ids look like `<time>-<process>-<counter>` or `<kind>-<time>-<process>-<detail>`. The first
+/// characters are the same for weeks.
 fn short_id(id: &str) -> &str {
-    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
+    let time = id
+        .split('-')
+        .find(|part| part.len() >= 8 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or(id);
+    time.char_indices()
+        .rev()
+        .nth(7)
+        .map_or(time, |(i, _)| &time[i..])
+}
+
+/// Width that [`runs_table`] needs for large numbers.
+const RUNS_TABLE_WIDTH: f32 = 560.0;
+
+/// Id of a run, which selects it. Returns `true` when another run was selected.
+fn run_id_label(
+    ui: &mut egui::Ui,
+    run: &JournalRunRecord,
+    selected: Option<&str>,
+    tokens: &ThemeTokens,
+) -> bool {
+    let is_selected = selected == Some(run.run_id.as_str());
+    let text = RichText::new(short_id(&run.run_id)).monospace();
+    let text = if is_selected {
+        text.strong().color(tokens.accent)
+    } else {
+        text.color(tokens.text_primary)
+    };
+    ui.selectable_label(is_selected, text)
+        .on_hover_text(&run.run_id)
+        .clicked()
+        && !is_selected
+}
+
+fn run_mode_badge(ui: &mut egui::Ui, run: &JournalRunRecord, tokens: &ThemeTokens) {
+    if run.dry_run {
+        ui_kit::pill_badge(ui, "dry-run", tokens.info, tokens);
+    } else {
+        ui_kit::pill_badge(ui, "live", tokens.success, tokens);
+    }
+}
+
+fn run_started_label(ui: &mut egui::Ui, run: &JournalRunRecord, tokens: &ThemeTokens) {
+    ui.label(
+        RichText::new(fmt_unix_timestamp(run.started_at_unix))
+            .monospace()
+            .size(11.0)
+            .color(tokens.text_secondary),
+    );
+}
+
+/// Measured and estimated space of a run.
+fn run_bytes_text(run: &JournalRunRecord) -> RichText {
+    let measured = fmt_bytes(run.freed_measured.max(0) as u64);
+    let estimated = fmt_bytes(run.est_bytes);
+    RichText::new(format!("{measured} / {estimated}"))
+        .monospace()
+        .size(11.5)
+        .strong()
+}
+
+/// The runs as a table. Returns the id of the run that was clicked.
+fn runs_table(
+    ui: &mut egui::Ui,
+    runs: &[JournalRunRecord],
+    selected: Option<&str>,
+    tokens: &ThemeTokens,
+) -> Option<String> {
+    let mut clicked = None;
+    egui::Grid::new("history_runs_grid")
+        .striped(true)
+        .min_col_width(48.0)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            for title in ["Run", "Mode", "Started (UTC)", "Vol", "Meas / Est", "Items"] {
+                ui.strong(RichText::new(title).size(11.5).color(tokens.text_secondary));
+            }
+            ui.end_row();
+
+            for run in runs {
+                if run_id_label(ui, run, selected, tokens) {
+                    clicked = Some(run.run_id.clone());
+                }
+                run_mode_badge(ui, run, tokens);
+                run_started_label(ui, run, tokens);
+                ui_kit::pill_badge(ui, &run.volume, tokens.text_secondary, tokens);
+                ui.label(run_bytes_text(run));
+                ui.label(
+                    RichText::new(fmt_count(run.items_ok))
+                        .monospace()
+                        .size(11.5),
+                );
+                ui.end_row();
+            }
+        });
+    clicked
+}
+
+/// The runs with two lines each, for when there is no room for [`runs_table`]. Returns the id of
+/// the run that was clicked.
+fn runs_list(
+    ui: &mut egui::Ui,
+    runs: &[JournalRunRecord],
+    selected: Option<&str>,
+    tokens: &ThemeTokens,
+) -> Option<String> {
+    let mut clicked = None;
+    ui.label(
+        RichText::new("Started (UTC) · measured / estimated · items")
+            .size(11.0)
+            .color(tokens.text_secondary),
+    );
+    for (i, run) in runs.iter().enumerate() {
+        let mut frame = egui::Frame::new()
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(4, 3));
+        if i % 2 == 1 {
+            frame = frame.fill(tokens.row_alt);
+        }
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui_kit::row_from_right(ui, |ui| {
+                run_started_label(ui, run, tokens);
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    if run_id_label(ui, run, selected, tokens) {
+                        clicked = Some(run.run_id.clone());
+                    }
+                    run_mode_badge(ui, run, tokens);
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui_kit::pill_badge(ui, &run.volume, tokens.text_secondary, tokens);
+                ui.label(run_bytes_text(run));
+                let items = RichText::new(format!("{} items", fmt_count(run.items_ok)))
+                    .size(11.5)
+                    .color(tokens.text_secondary);
+                // Otherwise the line would break inside the text.
+                let width = ui_kit::text_width(ui, items.clone(), egui::TextStyle::Body);
+                ui_kit::start_next_line_unless_fits(ui, width);
+                ui.label(items);
+            });
+        });
+    }
+    clicked
+}
+
+/// One item of a run: its path, rule, size and result.
+fn entry_row(ui: &mut egui::Ui, entry: &JournalEntryRecord, two_lines: bool, tokens: &ThemeTokens) {
+    // Room for the path when it shares the line with the rest.
+    const PATH_WIDTH: f32 = 160.0;
+
+    let path = |ui: &mut egui::Ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&entry.path)
+                    .size(11.5)
+                    .color(tokens.text_primary),
+            )
+            .truncate(),
+        );
+    };
+    let status_color = match entry.status.as_str() {
+        "deleted" | "recycled" | "simulated" => tokens.success,
+        "failed" | "error" => tokens.danger,
+        _ => tokens.text_secondary,
+    };
+    let rule = |ui: &mut egui::Ui, max_width: f32| {
+        ui_kit::pill_badge_within(ui, &entry.rule_id, tokens.text_secondary, max_width, tokens);
+    };
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if two_lines {
+        ui.add_space(3.0);
+        path(ui);
+    }
+    ui_kit::row_from_right(ui, |ui| {
+        ui_kit::pill_badge(ui, &entry.status, status_color, tokens);
+        ui.label(
+            RichText::new(fmt_bytes(entry.size_bytes))
+                .monospace()
+                .strong()
+                .size(11.5),
+        );
+        if two_lines {
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                rule(ui, ui.available_width());
+            });
+        } else {
+            rule(ui, ui.available_width() - PATH_WIDTH);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), path);
+        }
+    });
 }
 
 /// Renders the History tab contents.
@@ -66,14 +256,17 @@ pub fn render(
     ui.add_space(4.0);
 
     // Header and Refresh Control
-    ui.horizontal(|ui| {
-        ui_kit::section_header(
-            ui,
-            "Audit History",
-            Some("Persistent SQLite audit log of cleanups, simulations, and manual recycling."),
-            tokens,
-        );
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+    ui_kit::heading_row(
+        ui,
+        |ui| {
+            ui_kit::section_header(
+                ui,
+                "Audit History",
+                Some("Persistent SQLite audit log of cleanups, simulations, and manual recycling."),
+                tokens,
+            );
+        },
+        |ui| {
             let can_refresh = !state.is_loading_history;
             if ui_kit::secondary_button(ui, "Refresh History", can_refresh, tokens).clicked() {
                 let job = WorkerJob::LoadHistory {
@@ -87,8 +280,8 @@ pub fn render(
                 ui.spinner();
                 ui.label(RichText::new("Loading history...").color(tokens.info));
             }
-        });
-    });
+        },
+    );
 
     ui.add_space(10.0);
 
@@ -181,109 +374,22 @@ pub fn render(
                     ui.strong(format!("Recent Runs ({})", state.history_runs.len()));
                     ui.add_space(6.0);
 
-                    ScrollArea::both()
+                    let clicked = ScrollArea::vertical()
                         .id_salt("history_runs_scroll")
                         .max_height((body_h - 46.0).max(80.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            egui::Grid::new("history_runs_grid")
-                                .striped(true)
-                                .min_col_width(48.0)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.strong(
-                                        RichText::new("Run")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.strong(
-                                        RichText::new("Mode")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.strong(
-                                        RichText::new("Started (UTC)")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.strong(
-                                        RichText::new("Vol")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.strong(
-                                        RichText::new("Meas / Est")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.strong(
-                                        RichText::new("Items")
-                                            .size(11.5)
-                                            .color(tokens.text_secondary),
-                                    );
-                                    ui.end_row();
-
-                                    for run in &state.history_runs {
-                                        let is_selected = state.selected_history_run_id.as_deref()
-                                            == Some(&run.run_id);
-
-                                        let sid = short_id(&run.run_id);
-                                        let id_label = if is_selected {
-                                            RichText::new(sid)
-                                                .monospace()
-                                                .strong()
-                                                .color(tokens.accent)
-                                        } else {
-                                            RichText::new(sid)
-                                                .monospace()
-                                                .color(tokens.text_primary)
-                                        };
-
-                                        if ui.selectable_label(is_selected, id_label).clicked()
-                                            && !is_selected
-                                        {
-                                            select_run = Some(run.run_id.clone());
-                                        }
-
-                                        if run.dry_run {
-                                            ui_kit::pill_badge(ui, "dry-run", tokens.info, tokens);
-                                        } else {
-                                            ui_kit::pill_badge(ui, "live", tokens.success, tokens);
-                                        }
-
-                                        ui.label(
-                                            RichText::new(fmt_unix_timestamp(run.started_at_unix))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(tokens.text_secondary),
-                                        );
-
-                                        ui_kit::pill_badge(
-                                            ui,
-                                            &run.volume,
-                                            tokens.text_secondary,
-                                            tokens,
-                                        );
-
-                                        let meas = fmt_bytes(run.freed_measured.max(0) as u64);
-                                        let est = fmt_bytes(run.est_bytes);
-                                        ui.label(
-                                            RichText::new(format!("{meas} / {est}"))
-                                                .monospace()
-                                                .size(11.5)
-                                                .strong(),
-                                        );
-
-                                        ui.label(
-                                            RichText::new(fmt_count(run.items_ok))
-                                                .monospace()
-                                                .size(11.5),
-                                        );
-
-                                        ui.end_row();
-                                    }
-                                });
-                        });
+                            let selected = state.selected_history_run_id.as_deref();
+                            if ui.available_width() >= RUNS_TABLE_WIDTH {
+                                runs_table(ui, &state.history_runs, selected, tokens)
+                            } else {
+                                runs_list(ui, &state.history_runs, selected, tokens)
+                            }
+                        })
+                        .inner;
+                    if clicked.is_some() {
+                        select_run = clicked;
+                    }
                 });
         });
 
@@ -325,7 +431,9 @@ pub fn render(
                         );
                         ui.add_space(4.0);
 
-                        let row_h = 26.0;
+                        // The path gets a line of its own when it has to share too little room.
+                        let two_lines = ui.available_width() < 460.0;
+                        let row_h = if two_lines { 46.0 } else { 26.0 };
                         ScrollArea::vertical()
                             .id_salt("history_entries_scroll")
                             .max_height((body_h - 68.0).max(80.0))
@@ -345,62 +453,12 @@ pub fn render(
                                         );
                                     }
 
-                                    let right_w = (row_rect.width() * 0.45).clamp(170.0, 270.0);
-                                    let split_x =
-                                        (row_rect.max.x - right_w - 6.0).max(row_rect.min.x + 80.0);
-                                    let left_rect = Rect::from_min_max(
-                                        Pos2::new(row_rect.min.x + 6.0, row_rect.min.y),
-                                        Pos2::new(split_x, row_rect.max.y),
-                                    );
-                                    let right_rect = Rect::from_min_max(
-                                        Pos2::new(split_x + 6.0, row_rect.min.y),
-                                        Pos2::new(row_rect.max.x - 6.0, row_rect.max.y),
-                                    );
-
-                                    let mut left_ui = ui.new_child(
+                                    let mut row = ui.new_child(
                                         egui::UiBuilder::new()
-                                            .max_rect(left_rect)
-                                            .layout(egui::Layout::left_to_right(Align::Center)),
+                                            .max_rect(row_rect.shrink2(Vec2::new(6.0, 0.0)))
+                                            .layout(egui::Layout::top_down(Align::Min)),
                                     );
-                                    left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-                                    left_ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&entry.path)
-                                                .size(11.5)
-                                                .color(tokens.text_primary),
-                                        )
-                                        .truncate(),
-                                    );
-
-                                    let mut right_ui = ui.new_child(
-                                        egui::UiBuilder::new()
-                                            .max_rect(right_rect)
-                                            .layout(egui::Layout::right_to_left(Align::Center)),
-                                    );
-                                    right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                                    let status_col = match entry.status.as_str() {
-                                        "deleted" | "recycled" | "simulated" => tokens.success,
-                                        "failed" | "error" => tokens.danger,
-                                        _ => tokens.text_secondary,
-                                    };
-                                    ui_kit::pill_badge(
-                                        &mut right_ui,
-                                        &entry.status,
-                                        status_col,
-                                        tokens,
-                                    );
-                                    right_ui.label(
-                                        RichText::new(fmt_bytes(entry.size_bytes))
-                                            .monospace()
-                                            .strong()
-                                            .size(11.5),
-                                    );
-                                    ui_kit::pill_badge(
-                                        &mut right_ui,
-                                        &entry.rule_id,
-                                        tokens.text_secondary,
-                                        tokens,
-                                    );
+                                    entry_row(&mut row, entry, two_lines, tokens);
 
                                     row_resp.on_hover_text(&entry.path);
                                 }
@@ -428,5 +486,27 @@ pub fn render(
             selected_run: Some(run_id),
         };
         state.spawn_job(worker, job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_ids_tell_runs_apart() {
+        for (id, short) in [
+            // Cleanup runs of the same month.
+            ("000001a27bd62ced-00003b94-00000001", "7bd62ced"),
+            ("000001a2a290ade0-00003b94-00000002", "a290ade0"),
+            ("dupes-1798023930307-15252-0123456789ab", "23930307"),
+            ("recycle-1798023917123-15252-0", "23917123"),
+            // Anything else.
+            ("run-001", "run-001"),
+            ("", ""),
+            ("ünïcödé run", "cödé run"),
+        ] {
+            assert_eq!(short_id(id), short, "{id:?}");
+        }
     }
 }
