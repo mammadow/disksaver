@@ -971,7 +971,10 @@ fn render_relocation_card(
 
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Only the last of a known number of columns gets the rest of the row. Without the count
+            // the fields stay at the minimum column width, whatever `desired_width` says.
             egui::Grid::new("relocate_form_grid")
+                .num_columns(2)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(

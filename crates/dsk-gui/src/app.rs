@@ -3086,4 +3086,81 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn relocation_path_fields_stay_wide_enough_to_read_a_path() {
+        const SOURCE: &str = r"Z:\dsk-test\source";
+        const TARGET: &str = r"Z:\dsk-test\target";
+
+        // Lays out the Optimize tab in a window of this width and returns both fields' rectangles,
+        // found by their text in the accessibility tree.
+        let field_rects = |window_width: f32| -> [Rect; 2] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut app = test_app();
+            app.state.active_tab = ActiveTab::Optimize;
+            app.state.sidebar_collapsed = true;
+            app.optimize_state.relocate_source = SOURCE.to_string();
+            app.optimize_state.relocate_target_parent = TARGET.to_string();
+
+            let mut nodes = Vec::new();
+            for _ in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(window_width, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    app.render(ui);
+                });
+                nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .take()
+                    .expect("accessibility tree")
+                    .nodes;
+                out.drop_without_applying_deltas();
+            }
+            [SOURCE, TARGET].map(|text| {
+                let (_, node) = nodes
+                    .iter()
+                    .find(|(_, n)| {
+                        n.role() == egui::accesskit::Role::TextInput && n.value() == Some(text)
+                    })
+                    .unwrap_or_else(|| panic!("no text field contains {text}"));
+                let b = node.bounds().expect("field bounds");
+                Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                )
+            })
+        };
+
+        // Default and minimum window size: full width, both fields lined up.
+        for window_width in [1280.0, 900.0] {
+            let [source, target] = field_rects(window_width);
+            for field in [source, target] {
+                assert!(
+                    (field.width() - 340.0).abs() <= 2.0,
+                    "field is {} px wide in a {window_width} px window",
+                    field.width()
+                );
+            }
+            assert_eq!(source.left(), target.left(), "fields must line up");
+        }
+
+        // Less room than the fields ask for (a zoomed-in window): shrink, but stay inside.
+        let [source, target] = field_rects(575.0);
+        for field in [source, target] {
+            assert!(
+                field.width() >= 250.0 && field.width() < 340.0 && field.right() <= 575.0,
+                "field spans {}..{} in a 575 px window",
+                field.left(),
+                field.right()
+            );
+        }
+        assert_eq!(source.left(), target.left(), "fields must line up");
+    }
 }

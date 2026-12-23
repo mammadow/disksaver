@@ -6,6 +6,11 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The "Source Folder" and "Target Parent Dir" fields on the Optimize tab are wide enough to read and
+  type a path. They were only a few pixels wide.
+
 ## [0.2.0] - 2026-12-23
 
 This version fixes several ways to lose data and closes gaps around the administrator helper.
