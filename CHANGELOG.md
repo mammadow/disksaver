@@ -8,6 +8,9 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ### Fixed
 
+- Badges on the Optimize tab no longer cover the buttons next to them in a small window. The buttons
+  move to their own line when there is not enough room, for example "Enable" in the "Windows
+  Reserved Storage" row.
 - The "Source Folder" and "Target Parent Dir" fields on the Optimize tab are wide enough to read and
   type a path. They were only a few pixels wide.
 
