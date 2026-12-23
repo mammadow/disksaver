@@ -24,6 +24,7 @@ use crate::index::{EntryBatch, Index, IndexBuilder, NodeFlags, RawEntry};
 use crate::ntfs::{Phase, Progress, TAG_WOF, is_cloud_tag};
 use crate::volume::VolumeInfo;
 use crate::win::util::HandleGuard;
+use crate::win::wof::looks_wof_compressed;
 
 /// Options controlling directory scanning behavior.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,10 +376,14 @@ fn scan_dir_task<'scope>(
                     } else {
                         let logical = info.EndOfFile.max(0) as u64;
                         let mut allocated = info.AllocationSize.max(0) as u64;
+                        // Files that Windows compressed through WOF are listed as ordinary files
+                        // without any allocated space.
+                        let no_space_listed = allocated == 0 && logical > 0;
                         if ctx.opts.refine_sizes
-                            && flags.intersects(
-                                NodeFlags::COMPRESSED | NodeFlags::SPARSE | NodeFlags::REPARSE,
-                            )
+                            && (no_space_listed
+                                || flags.intersects(
+                                    NodeFlags::COMPRESSED | NodeFlags::SPARSE | NodeFlags::REPARSE,
+                                ))
                         {
                             let mut file_w =
                                 Vec::with_capacity(dir_path_w.len() + 1 + name_slice.len() + 1);
@@ -397,6 +402,9 @@ fn scan_dir_task<'scope>(
                             if low != u32::MAX || unsafe { GetLastError() } == WIN32_ERROR(0) {
                                 let raw = ((high as u64) << 32) | (low as u64);
                                 allocated = round_up(raw, ctx.volume.cluster_size);
+                                if no_space_listed && looks_wof_compressed(flags, logical, raw) {
+                                    flags |= NodeFlags::WOF;
+                                }
                             }
                         }
                         (logical, allocated)

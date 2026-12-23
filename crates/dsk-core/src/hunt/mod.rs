@@ -1379,6 +1379,8 @@ fn unaccounted(index: &Index, ctx: &HuntContext<'_>) -> Option<Unaccounted> {
                 "directory scans do not see NTFS metadata ($MFT, $LogFile, USN journal) or alternate data streams".into(),
             );
         }
+        causes
+            .push("Windows counts the space it reserves, for example for updates, as used".into());
     }
     Some(Unaccounted {
         volume_used_bytes: used,

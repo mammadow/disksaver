@@ -176,11 +176,26 @@ fn mft_total_matches_volume_used() {
         scan_volume(&fix, &opts(ScanMethod::Mft), &|_| {}, &no_cancel()).expect("MFT scan failed");
     let check = r.check.expect("MFT scan should produce UsageCheck");
     assert!(
-        check.diff_pct <= 2.0,
+        check.diff_pct <= 0.5,
         "diff_pct too high: {}% (scanned: {}, volume used: {})",
         check.diff_pct,
         check.scanned_alloc,
         check.volume_used
+    );
+}
+
+/// Windows reserves about 12 MB even on a small volume. Counting that as used made the check reject
+/// a correct scan, and the slower folder scan ran instead.
+#[test]
+#[ignore = "needs admin and DSK_FIXTURE VHDX"]
+fn auto_scan_of_a_small_volume_keeps_the_mft_result() {
+    let fix = fixture_path();
+    let r = scan_volume(&fix, &opts(ScanMethod::Auto), &|_| {}, &no_cancel()).expect("scan failed");
+    assert_eq!(
+        r.method_used,
+        ScanMethod::Mft,
+        "fallback: {:?}",
+        r.fallback_reason
     );
 }
 
@@ -193,11 +208,13 @@ fn many_links_file_counted_once() {
     let ix = &r.index;
 
     let links_dir = find_node_by_rel_path(ix, "links").expect("links dir must exist");
+    // The folder's own list of 201 names takes a few clusters too.
     assert_eq!(
-        ix.total_allocated(links_dir),
+        ix.total_allocated(links_dir) - ix.allocated(links_dir),
         1 << 20,
-        "links dir total_allocated expected 1 MiB (1048576), got {}",
-        ix.total_allocated(links_dir)
+        "the linked file must count once (1 MiB): total {}, folder itself {}",
+        ix.total_allocated(links_dir),
+        ix.allocated(links_dir)
     );
 
     let non_dup_links = ix

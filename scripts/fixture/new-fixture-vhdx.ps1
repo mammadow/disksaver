@@ -54,6 +54,10 @@ assign letter=$Letter
     }
 }
 
+# Windows Server does not attach the compression filter to new volumes, and `compact /exe` fails
+# without it. On Windows 11 it is attached already, and the error for that is ignored.
+& cmd /c "fltmc attach wof ${Letter}: >nul 2>&1"
+
 $driveRoot = "${Letter}:\"
 Write-Host "Populating fixture on $driveRoot via dsk-fixture..."
 $env:Path += ";$env:USERPROFILE\.cargo\bin"

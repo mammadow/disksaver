@@ -36,6 +36,7 @@ use crate::ntfs::{
 };
 use crate::time::filetime_to_min2000;
 use crate::win::util::HandleGuard;
+use crate::win::wof::looks_wof_compressed;
 
 /// Hard upper bound on raw USN events before falling back to a sequential full MFT scan.
 pub const DEFAULT_MAX_USN_EVENTS: usize = 200_000;
@@ -285,7 +286,10 @@ fn stat_file_by_frn(vol_handle: HANDLE, frn: u64, cluster_size: u32) -> FrnStat 
         }
     }
 
-    let flags = attributes_to_node_flags(basic.FileAttributes, is_dir, reparse_tag);
+    let mut flags = attributes_to_node_flags(basic.FileAttributes, is_dir, reparse_tag);
+    if looks_wof_compressed(flags, logical, allocated) {
+        flags |= NodeFlags::WOF;
+    }
     if !is_dir
         && allocated == 0
         && logical > 0
@@ -495,6 +499,46 @@ mod tests {
         assert!(flags.contains(NodeFlags::CLOUD));
         assert!(flags.contains(NodeFlags::REPARSE));
         assert!(flags.contains(NodeFlags::WOF));
+    }
+
+    #[test]
+    fn wof_compressed_file_is_marked_and_keeps_its_real_size() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        use crate::win::wof::{
+            WofAlgorithm, allocated_file_size, apply_compact_exe_compression_batch,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("wof.txt");
+        std::fs::write(&path, "The quick brown fox.\n".repeat(50_000)).unwrap();
+        apply_compact_exe_compression_batch(std::slice::from_ref(&path), WofAlgorithm::Lzx)
+            .unwrap();
+        let stored = allocated_file_size(&path).unwrap();
+        if stored >= std::fs::metadata(&path).unwrap().len() {
+            eprintln!("skipped: this volume does not support WOF compression");
+            return;
+        }
+
+        // A handle to any file on the volume is enough to open another one by its number.
+        let file = std::fs::File::open(&path).unwrap();
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` belongs to `file`, which stays open, and `info` is writable.
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.unwrap();
+        let frn = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        match stat_file_by_frn(handle, frn, 4096) {
+            FrnStat::Ok {
+                allocated, flags, ..
+            } => {
+                assert_eq!(allocated.div_ceil(4096), stored.div_ceil(4096));
+                assert!(flags.contains(NodeFlags::WOF), "{flags:?}");
+            }
+            _ => panic!("the file must be readable"),
+        }
     }
 
     #[test]

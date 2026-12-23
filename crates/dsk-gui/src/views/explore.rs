@@ -6,8 +6,8 @@
 use dsk_core::{NodeFlags, NodeId, ROOT, open_item, reveal_in_explorer};
 use eframe::egui::epaint::{CornerRadius, FontId, Stroke};
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
-    StrokeKind, Vec2,
+    self, Align, Color32, CursorIcon, Margin, Pos2, Rect, RichText, ScrollArea, Sense, StrokeKind,
+    Vec2,
 };
 
 use crate::app_state::{ActiveTab, AppState, ConfirmAction};
@@ -40,6 +40,23 @@ fn reveal_async(path: &std::path::Path) {
     std::thread::spawn(move || {
         let _ = reveal_in_explorer(&p);
     });
+}
+
+/// One line of text that ends in "…" when it is wider than `max_width`, so that the start of a name
+/// stays readable in a narrow tile.
+fn elided_line(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    painter.layout_job(job)
 }
 
 /// Renders the shared right-click context menu for any node (treemap tile or tree row).
@@ -422,54 +439,29 @@ pub fn render(
         }
 
         if w >= 48.0 && h >= 18.0 {
-            let clipped = painter.with_clip_rect(tile_rect.shrink(3.0));
+            let inner = tile_rect.shrink(3.0);
+            let clipped = painter.with_clip_rect(inner);
+            let label = |center: Pos2, text: &str, size: f32, color: Color32| {
+                let galley = elided_line(&clipped, text, size, inner.width());
+                let pos = center - galley.size() / 2.0;
+                clipped.galley_with_override_text_color(
+                    pos + Vec2::new(0.0, 1.0),
+                    galley.clone(),
+                    shadow_col,
+                );
+                clipped.galley_with_override_text_color(pos, galley, color);
+            };
+            let c = tile_rect.center();
             if w >= 86.0 && h >= 34.0 {
-                let name_pos = Pos2::new(tile_rect.center().x, tile_rect.center().y - 7.0);
-                let size_pos = Pos2::new(tile_rect.center().x, tile_rect.center().y + 7.5);
-                clipped.text(
-                    name_pos + Vec2::new(0.0, 1.0),
-                    Align2::CENTER_CENTER,
-                    &item.label,
-                    FontId::proportional(11.5),
-                    shadow_col,
-                );
-                clipped.text(
-                    name_pos,
-                    Align2::CENTER_CENTER,
-                    &item.label,
-                    FontId::proportional(11.5),
-                    Color32::WHITE,
-                );
-                clipped.text(
-                    size_pos + Vec2::new(0.0, 1.0),
-                    Align2::CENTER_CENTER,
-                    fmt_bytes(item.bytes),
-                    FontId::proportional(10.0),
-                    shadow_col,
-                );
-                clipped.text(
-                    size_pos,
-                    Align2::CENTER_CENTER,
-                    fmt_bytes(item.bytes),
-                    FontId::proportional(10.0),
+                label(c - Vec2::new(0.0, 7.0), &item.label, 11.5, Color32::WHITE);
+                label(
+                    c + Vec2::new(0.0, 7.5),
+                    &fmt_bytes(item.bytes),
+                    10.0,
                     theme::with_alpha(Color32::WHITE, 230),
                 );
             } else {
-                let c = tile_rect.center();
-                clipped.text(
-                    c + Vec2::new(0.0, 1.0),
-                    Align2::CENTER_CENTER,
-                    &item.label,
-                    FontId::proportional(10.5),
-                    shadow_col,
-                );
-                clipped.text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    &item.label,
-                    FontId::proportional(10.5),
-                    Color32::WHITE,
-                );
+                label(c, &item.label, 10.5, Color32::WHITE);
             }
         }
     }
