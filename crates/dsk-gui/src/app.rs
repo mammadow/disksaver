@@ -2420,6 +2420,385 @@ mod tests {
         assert_eq!(app.worker.lane_spawn_count(JobLane::Heavy), 0);
     }
 
+    /// Fills every row of the Optimize tab that has both badges and buttons, with long but realistic
+    /// values. `None` for the two settings is the widest case: it offers "Enable" and "Disable".
+    fn fill_optimize_rows(app: &mut DiskSaverApp, setting: Option<bool>) {
+        use dsk_core::optimize::{
+            CloudDehydrateCandidate, SystemTunablesStatus, VhdxCandidate, VhdxKind,
+        };
+        const GIB: u64 = 1 << 30;
+
+        app.state.active_tab = ActiveTab::Optimize;
+        app.state.compact_os_state = setting;
+        app.state.tunables_status = Some(SystemTunablesStatus {
+            system_drive: "C:".to_string(),
+            hiberfil_bytes: Some(25 * GIB + GIB / 2),
+            is_laptop_battery_present: true,
+            vss_used_bytes: Some(107 * GIB + GIB / 2),
+            vss_max_bytes: Some(186 * GIB + GIB / 4),
+            reserved_storage_enabled: setting,
+            servicing_busy: true,
+        });
+        app.state.vhdx_candidates = [
+            ("ext4.vhdx", VhdxKind::WslDistro, Some("Ubuntu-24.04-LTS")),
+            (
+                "Windows 11 development environment.vhdx",
+                VhdxKind::HyperVOrVirtualBox,
+                None,
+            ),
+        ]
+        .map(|(name, kind, distro)| VhdxCandidate {
+            path: PathBuf::from(r"Z:\dsk-test").join(name),
+            kind,
+            distro_name: distro.map(str::to_string),
+            host_allocated_bytes: 80 * GIB,
+            guest_used_bytes: Some(30 * GIB),
+            est_reclaimable_bytes: 50 * GIB,
+            locked_by: Vec::new(),
+        })
+        .to_vec();
+        app.state.cloud_candidates = vec![CloudDehydrateCandidate {
+            node_id: 1,
+            path: PathBuf::from(r"Z:\dsk-test\Quarterly report and forecast 2026 (final).pptx"),
+            allocated_bytes: 107 * GIB + GIB / 2,
+            days_since_access: 1234,
+        }];
+        app.state.active_relocations = vec![dsk_core::clean::RelocationRecord {
+            id: "reloc-1".to_string(),
+            created_at_unix: 1_700_000_000,
+            source_path: r"Z:\dsk-test\source".to_string(),
+            target_path: r"Z:\dsk-test\target".to_string(),
+            bytes_moved: 1007 * GIB,
+            file_count: 1_234_567,
+            status: "active".to_string(),
+        }];
+    }
+
+    /// Context that reports the accessibility tree. `system_fonts` selects the fonts of the real app
+    /// instead of the ones built into egui.
+    fn accessible_context(system_fonts: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        if system_fonts {
+            theme::install_system_fonts(&ctx);
+        }
+        ctx
+    }
+
+    /// Rectangles of all labels and buttons after the layout has settled, by their text.
+    fn labels_and_buttons(
+        ctx: &egui::Context,
+        app: &mut DiskSaverApp,
+        window: Vec2,
+    ) -> Vec<(String, Rect)> {
+        use egui::accesskit::Role;
+
+        let mut nodes = Vec::new();
+        for _ in 0..5 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.render(ui);
+            });
+            nodes = out
+                .platform_output
+                .accesskit_update
+                .take()
+                .expect("accessibility tree")
+                .nodes;
+            out.drop_without_applying_deltas();
+        }
+        nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let text = match n.role() {
+                    Role::Label => n.value(),
+                    Role::Button => n.label(),
+                    _ => None,
+                }?;
+                let b = n.bounds()?;
+                Some((
+                    text.to_string(),
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optimize_badges_and_buttons_never_overlap_at_the_minimum_window_size() {
+        // All of these are matched by the start of their text.
+        const TITLES: &[&str] = &[
+            "Non-Destructive Space Reclamation",
+            "Reclaim gigabytes of disk space",
+            "ext4.vhdx",
+            "Windows 11 development environment.vhdx",
+            "CompactOS (Operating System Compression)",
+            "Hibernation (hiberfil.sys)",
+            "VSS Shadow Storage (C:)",
+            "Windows Reserved Storage (~7 GB)",
+            "Quarterly report and forecast 2026 (final).pptx",
+            "107.5 GiB · 1234d old",
+        ];
+        const BADGES: &[&str] = &[
+            "WslDistro",
+            "HyperVOrVirtualBox",
+            "25.5 GiB",
+            "Battery detected",
+            "Used: ",
+            "Max: ",
+            "Windows servicing busy",
+            "1 candidates · ",
+            "1,234,567 files · ",
+        ];
+        // Text of the state badges, which depends on the setting.
+        const STATES: &[&str] = &["PROBING...", "UNKNOWN", "ENABLED", "DISABLED"];
+        const BUTTONS: &[&str] = &[
+            "Refresh Optimizers",
+            "Simulation",
+            "Set Sparse (Ubuntu-24.04-LTS)",
+            "Compact (diskpart)",
+            "Full",
+            "Reduced (~20% RAM)",
+            "Off",
+            "Set Cap (5%)",
+            "Prune Oldest",
+            "Dehydrate All In-Sync",
+            "Dehydrate",
+            "Undo Relocation...",
+        ];
+        const ENABLE: &[&str] = &["Enable CompactOS (~2-4 GB free)", "Enable"];
+        const DISABLE: &[&str] = &["Disable CompactOS", "Disable (~7 GB free)"];
+
+        let starts_with_any =
+            |text: &str, names: &[&str]| names.iter().any(|name| text.starts_with(name));
+
+        let mut problems = Vec::new();
+        for (sidebar_collapsed, sidebar_width) in [(false, 212.0), (true, 60.0)] {
+            for (setting, system_fonts) in [
+                (None, false),
+                (None, true),
+                (Some(true), true),
+                (Some(false), true),
+            ] {
+                let mut app = test_app();
+                app.state.sidebar_collapsed = sidebar_collapsed;
+                fill_optimize_rows(&mut app, setting);
+                let ctx = accessible_context(system_fonts);
+                let widgets = labels_and_buttons(&ctx, &mut app, Vec2::new(900.0, 600.0));
+                let case = format!(
+                    "collapsed={sidebar_collapsed}, setting={setting:?}, system_fonts={system_fonts}"
+                );
+
+                let mut button_names = BUTTONS.to_vec();
+                if setting != Some(true) {
+                    button_names.extend(ENABLE);
+                }
+                if setting != Some(false) {
+                    button_names.extend(DISABLE);
+                }
+                for name in &button_names {
+                    assert!(
+                        widgets.iter().any(|(text, _)| text == name),
+                        "no button {name:?} ({case})"
+                    );
+                }
+                for name in TITLES.iter().chain(BADGES) {
+                    assert!(
+                        widgets.iter().any(|(text, _)| text.starts_with(name)),
+                        "no label {name:?} ({case})"
+                    );
+                }
+
+                // The buttons at the right edge, with the progress note next to "Refresh Optimizers".
+                let right: Vec<_> = widgets
+                    .iter()
+                    .filter(|(text, _)| {
+                        text == "Probing..." || button_names.contains(&text.as_str())
+                    })
+                    .collect();
+                for (text, rect) in &widgets {
+                    let rect = if starts_with_any(text, BADGES) || STATES.contains(&text.as_str()) {
+                        // A badge is drawn 8 x 3 points larger than its text.
+                        rect.expand2(Vec2::new(8.0, 3.0))
+                    } else if starts_with_any(text, TITLES) {
+                        *rect
+                    } else {
+                        continue;
+                    };
+                    for (other, other_rect) in &right {
+                        if rect.intersects(*other_rect) {
+                            problems.push(format!(
+                                "{text:?} {rect:?} overlaps {other:?} {other_rect:?} ({case})"
+                            ));
+                        }
+                    }
+                }
+                for (i, (text, rect)) in right.iter().enumerate() {
+                    if rect.left() < sidebar_width || rect.right() > 900.0 {
+                        problems.push(format!("{text:?} is cut off at {rect:?} ({case})"));
+                    }
+                    for (other, other_rect) in &right[i + 1..] {
+                        if rect.intersects(*other_rect) {
+                            problems.push(format!("{text:?} overlaps {other:?} ({case})"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn optimize_buttons_stay_on_the_title_line_at_the_default_window_size() {
+        for system_fonts in [false, true] {
+            let mut app = test_app();
+            fill_optimize_rows(&mut app, None);
+            let ctx = accessible_context(system_fonts);
+            let widgets = labels_and_buttons(&ctx, &mut app, Vec2::new(1280.0, 820.0));
+            let rect = |name: &str| {
+                widgets
+                    .iter()
+                    .find(|(text, _)| text == name)
+                    .unwrap_or_else(|| panic!("no widget {name:?}"))
+                    .1
+            };
+            for (title, button) in [
+                ("ext4.vhdx", "Set Sparse (Ubuntu-24.04-LTS)"),
+                (
+                    "CompactOS (Operating System Compression)",
+                    "Enable CompactOS (~2-4 GB free)",
+                ),
+                ("Hibernation (hiberfil.sys)", "Full"),
+                ("VSS Shadow Storage (C:)", "Set Cap (5%)"),
+                ("Windows Reserved Storage (~7 GB)", "Enable"),
+            ] {
+                let (title_rect, button_rect) = (rect(title), rect(button));
+                assert!(
+                    (title_rect.center().y - button_rect.center().y).abs() <= 2.0,
+                    "{title:?} at {title_rect:?}, {button:?} at {button_rect:?}"
+                );
+            }
+            // The rows end at the same right edge.
+            for last in ["Disable CompactOS", "Prune Oldest", "Disable (~7 GB free)"] {
+                assert!(
+                    (rect("Off").right() - rect(last).right()).abs() <= 0.5,
+                    "{last:?} ends at {}, \"Off\" at {}",
+                    rect(last).right(),
+                    rect("Off").right()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn optimize_buttons_ask_to_confirm_the_action_on_their_label() {
+        let window = Vec2::new(1280.0, 2000.0);
+        for (button, title, action) in [
+            (
+                "Set Sparse (Ubuntu-24.04-LTS)",
+                "Enable Sparse VHDX + Compact",
+                r#"ext4.vhdx", distro: Some("Ubuntu-24.04-LTS"), dry_run: false"#,
+            ),
+            (
+                "Enable CompactOS (~2-4 GB free)",
+                "Enable CompactOS",
+                "SetCompactOs { enable: true }",
+            ),
+            (
+                "Disable CompactOS",
+                "Disable CompactOS",
+                "SetCompactOs { enable: false }",
+            ),
+            ("Full", "Full Hibernation", "SetHiberfile { mode: Full }"),
+            (
+                "Reduced (~20% RAM)",
+                "Reduce Hibernation File",
+                "SetHiberfile { mode: Reduced }",
+            ),
+            ("Off", "Turn Off Hibernation", "SetHiberfile { mode: Off }"),
+            (
+                "Set Cap (5%)",
+                "Cap Shadow Storage",
+                r#"VssResize { drive: "C:", max_percent: 5 }"#,
+            ),
+            (
+                "Prune Oldest",
+                "Delete Oldest Shadow Copy",
+                r#"VssPruneOldest { drive: "C:" }"#,
+            ),
+            (
+                "Enable",
+                "Enable Reserved Storage",
+                "SetReservedStorage { enabled: true }",
+            ),
+            (
+                "Disable (~7 GB free)",
+                "Disable Reserved Storage",
+                "SetReservedStorage { enabled: false }",
+            ),
+            (
+                "Dehydrate All In-Sync",
+                "Dehydrate Cloud Files",
+                "DehydrateCloudFiles",
+            ),
+            ("Dehydrate", "Dehydrate Cloud File", "DehydrateCloudFiles"),
+            ("Undo Relocation...", "", "reloc-1"),
+        ] {
+            let mut app = test_app();
+            app.is_elevated = true;
+            fill_optimize_rows(&mut app, None);
+            if let Some(tunables) = &mut app.state.tunables_status {
+                tunables.servicing_busy = false;
+            }
+            let ctx = accessible_context(false);
+            let pos = labels_and_buttons(&ctx, &mut app, window)
+                .iter()
+                .find(|(text, _)| text == button)
+                .unwrap_or_else(|| panic!("no button {button:?}"))
+                .1
+                .center();
+
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }));
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    app.render(ui);
+                });
+                out.drop_without_applying_deltas();
+            }
+
+            let (shown_title, shown_action) = match &app.state.confirm_modal {
+                Some(ConfirmAction::ApplyOptimizer { title, action, .. }) => {
+                    (title.as_str(), format!("{action:?}"))
+                }
+                Some(ConfirmAction::UndoRelocation { id, .. }) => ("", id.clone()),
+                Some(_) => panic!("{button:?} opened another kind of question"),
+                None => panic!("{button:?} did not ask for confirmation"),
+            };
+            assert_eq!(shown_title, title, "clicked {button:?}");
+            assert!(
+                shown_action.contains(action),
+                "clicked {button:?}, asked for {shown_action}"
+            );
+        }
+    }
+
     #[test]
     fn all_tabs_are_frame_stable_and_never_spawn_from_the_render_loop() {
         let ctx = egui::Context::default();

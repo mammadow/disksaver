@@ -730,6 +730,122 @@ pub fn row_from_right<R>(
     )
 }
 
+/// Width of `text` on a single line.
+fn text_width(ui: &egui::Ui, text: RichText, style: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
+
+/// Moves on to the next line of a wrapping row when a widget of this width does not fit on the
+/// current one. Does nothing in other layouts.
+///
+/// A wrapping row cannot see into a frame or a scope, so a widget inside one has to do this itself.
+fn start_next_line_unless_fits(ui: &mut egui::Ui, width: f32) {
+    let left = ui.available_size_before_wrap().x;
+    let line_has_widgets = left < ui.max_rect().width();
+    if ui.layout().main_wrap() && line_has_widgets && width > left {
+        ui.end_row();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// A button for [`row_with_buttons`]. `action` is what the row returns when it is clicked.
+pub struct RowButton<T> {
+    kind: RowButtonKind,
+    label: String,
+    enabled: bool,
+    action: T,
+}
+
+impl<T> RowButton<T> {
+    pub fn primary(label: impl Into<String>, enabled: bool, action: T) -> Self {
+        Self::new(RowButtonKind::Primary, label, enabled, action)
+    }
+
+    pub fn secondary(label: impl Into<String>, enabled: bool, action: T) -> Self {
+        Self::new(RowButtonKind::Secondary, label, enabled, action)
+    }
+
+    pub fn danger(label: impl Into<String>, enabled: bool, action: T) -> Self {
+        Self::new(RowButtonKind::Danger, label, enabled, action)
+    }
+
+    fn new(kind: RowButtonKind, label: impl Into<String>, enabled: bool, action: T) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            enabled,
+            action,
+        }
+    }
+
+    /// Room the button needs. Never too small, but up to 4 points too large: whether the outline
+    /// adds to the width depends on the theme and on the button's state.
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        const OUTLINE: f32 = 1.0;
+        // egui 0.38 draws button labels in the body style, not in `TextStyle::Button`.
+        text_width(ui, RichText::new(&self.label), egui::TextStyle::Body)
+            + 2.0 * (ui.spacing().button_padding.x + OUTLINE)
+    }
+
+    fn show(&self, ui: &mut egui::Ui, tokens: &ThemeTokens) -> egui::Response {
+        match self.kind {
+            RowButtonKind::Primary => primary_button(ui, &self.label, self.enabled, tokens),
+            RowButtonKind::Secondary => secondary_button(ui, &self.label, self.enabled, tokens),
+            RowButtonKind::Danger => danger_button(ui, &self.label, self.enabled, tokens),
+        }
+    }
+}
+
+/// A row with a title and badges on the left and `buttons`, listed from left to right, at the right
+/// edge. Returns the action of the button that was clicked.
+///
+/// The buttons get a line of their own when they do not fit next to the rest. A right-to-left
+/// layout inside `Ui::horizontal` would draw them over the badges instead.
+pub fn row_with_buttons<T>(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    add_left: impl FnOnce(&mut egui::Ui),
+    buttons: Vec<RowButton<T>>,
+) -> Option<T> {
+    ui.horizontal_wrapped(|ui| {
+        add_left(ui);
+
+        let gaps = buttons.len().saturating_sub(1) as f32 * ui.spacing().item_spacing.x;
+        let buttons_width = gaps + buttons.iter().map(|b| b.width(ui)).sum::<f32>();
+        start_next_line_unless_fits(ui, buttons_width);
+
+        let line = Vec2::new(
+            ui.available_size_before_wrap().x,
+            ui.spacing().interact_size.y,
+        );
+        let layout = egui::Layout::right_to_left(Align::Center)
+            // Only a very long label or a very narrow window needs more than one line of buttons.
+            .with_main_wrap(buttons_width > line.x);
+        ui.allocate_ui_with_layout(line, layout, |ui| {
+            let mut clicked = None;
+            for button in buttons.into_iter().rev() {
+                let width = button.width(ui);
+                start_next_line_unless_fits(ui, width);
+                if button.show(ui, tokens).clicked() {
+                    clicked = Some(button.action);
+                }
+            }
+            clicked
+        })
+        .inner
+    })
+    .inner
+}
+
 /// Theme-aware callout banner. Returns `true` when the close button was clicked.
 pub fn callout_banner(
     ui: &mut egui::Ui,
@@ -814,14 +930,17 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32, tokens: &ThemeT
         if tokens.is_dark { 0.20 } else { 0.12 },
     );
     let stroke = theme::tint_on(tokens.border, color, 0.45);
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(color));
-        });
+        .inner_margin(Margin::symmetric(7, 2));
+    let text = RichText::new(text).size(11.0).strong().color(color);
+    let width = text_width(ui, text.clone(), egui::TextStyle::Body) + frame.total_margin().sum().x;
+    start_next_line_unless_fits(ui, width);
+    frame.show(ui, |ui| {
+        ui.label(text);
+    });
 }
 
 /// Compact badge with a solid colored dot and crisp label.
@@ -1018,23 +1137,9 @@ pub fn chip_toggle(
     } else {
         RichText::new(label).size(11.5).color(text_col)
     };
-    // A wrapping row cannot see into the scope below, so a chip that no longer fits has to start
-    // the next line itself.
-    if ui.layout().main_wrap() {
-        let label_width = egui::WidgetText::from(text.clone())
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Button,
-            )
-            .size()
-            .x;
-        let chip_width = label_width + 2.0 * ui.spacing().button_padding.x;
-        if chip_width > ui.available_size_before_wrap().x {
-            ui.end_row();
-        }
-    }
+    let chip_width =
+        text_width(ui, text.clone(), egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+    start_next_line_unless_fits(ui, chip_width);
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = fill;
@@ -1484,6 +1589,78 @@ mod tests {
         let one_line = height(2);
         assert!(one_line < 40.0, "row height {one_line}");
         assert!(height(20) > 1.5 * one_line);
+    }
+
+    #[test]
+    fn row_buttons_move_to_their_own_line_when_they_do_not_fit() {
+        let tokens = ThemeTokens::dark();
+        // Height of a row with this much on the left and this many buttons of about 100 points.
+        let height = |left: f32, buttons: usize| {
+            height_on_page(|ui| {
+                let buttons = (0..buttons)
+                    .map(|_| RowButton::secondary("Reduced file", true, ()))
+                    .collect();
+                row_with_buttons(ui, &tokens, |ui| ui.add_space(left), buttons);
+                assert!(ui.min_rect().right() <= 1000.0, "{:?}", ui.min_rect());
+            })
+        };
+        let one_line = height(100.0, 2);
+        assert!(one_line < 40.0, "row height {one_line}");
+        let two_lines = height(900.0, 2);
+        assert!(
+            two_lines > 1.5 * one_line && two_lines < 2.5 * one_line,
+            "row height {two_lines}, one line is {one_line}"
+        );
+        assert!(height(100.0, 20) > 2.5 * one_line);
+    }
+
+    #[test]
+    fn row_buttons_are_never_wider_than_measured() {
+        let tokens = ThemeTokens::dark();
+        for themed in [true, false] {
+            let ctx = egui::Context::default();
+            if themed {
+                theme::apply_theme(&ctx, &tokens);
+            }
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for label in ["Off", "Enable CompactOS (~2-4 GB free)"] {
+                    for button in [
+                        RowButton::primary(label, true, ()),
+                        RowButton::secondary(label, true, ()),
+                        RowButton::danger(label, true, ()),
+                        RowButton::primary(label, false, ()),
+                    ] {
+                        let measured = button.width(ui);
+                        let drawn = button.show(ui, &tokens).rect.width();
+                        assert!(
+                            measured >= drawn && measured <= drawn + 4.1,
+                            "{label:?} (themed={themed}): measured {measured}, drawn {drawn}"
+                        );
+                    }
+                }
+            });
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn badges_move_to_the_next_line_when_the_row_is_full() {
+        let tokens = ThemeTokens::dark();
+        let height = |used: f32| {
+            height_on_page(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(used);
+                    pill_badge(ui, "Windows servicing busy", tokens.danger, &tokens);
+                });
+            })
+        };
+        let one_line = height(100.0);
+        assert!(one_line < 40.0, "row height {one_line}");
+        let two_lines = height(950.0);
+        assert!(
+            two_lines > one_line && two_lines < 2.5 * one_line,
+            "row height {two_lines}, one line is {one_line}"
+        );
     }
 
     #[test]

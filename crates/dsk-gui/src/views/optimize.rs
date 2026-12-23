@@ -17,7 +17,7 @@ use eframe::egui::{self, Align, RichText, ScrollArea};
 
 use crate::app_state::{AppState, ConfirmAction, OptimizerAction};
 use crate::theme::{ThemeTokens, fmt_bytes, fmt_count};
-use crate::ui_kit::{self, Icon};
+use crate::ui_kit::{self, Icon, RowButton};
 use crate::worker::{WorkerHandle, WorkerJob};
 
 /// Cached "is this an existing local directory?" check keyed by the exact input text, so typing
@@ -224,13 +224,8 @@ fn admin_hint(
     });
 }
 
-fn confirm_system_intent(
-    state: &mut AppState,
-    title: &str,
-    detail: String,
-    intent: OptimizerIntent,
-) {
-    state.confirm_modal = Some(ConfirmAction::ApplyOptimizer {
+fn system_intent(title: &str, detail: String, intent: OptimizerIntent) -> ConfirmAction {
+    ConfirmAction::ApplyOptimizer {
         title: title.to_string(),
         target_path: intent.label(),
         detail,
@@ -238,7 +233,7 @@ fn confirm_system_intent(
             intent,
             dry_run: false,
         },
-    });
+    }
 }
 
 fn render_vhdx_card(
@@ -289,78 +284,75 @@ fn render_vhdx_card(
         for candidate in &state.vhdx_candidates {
             ui_kit::inset_frame(tokens).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let file_name = candidate
-                        .path
-                        .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "virtual_disk.vhdx".to_string());
+                let file_name = candidate
+                    .path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "virtual_disk.vhdx".to_string());
+                let target = candidate.path.to_string_lossy().to_string();
 
-                    ui.strong(RichText::new(&file_name).color(tokens.text_primary));
-                    ui_kit::pill_badge(ui, &format!("{:?}", candidate.kind), tokens.info, tokens);
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let target = candidate.path.to_string_lossy().to_string();
-                        if ui_kit::primary_button(
-                            ui,
-                            "Compact (diskpart)",
-                            caps.process_elevated && !busy,
-                            tokens,
-                        )
-                        .clicked()
-                        {
-                            pending = Some(ConfirmAction::ApplyOptimizer {
-                                title: "Compact Virtual Disk".to_string(),
-                                target_path: target.clone(),
-                                detail: format!(
-                                    "Will shut down WSL, verify no process locks, and run diskpart compact on {}.",
-                                    candidate.path.display()
-                                ),
-                                action: OptimizerAction::CompactVhdx {
-                                    path: candidate.path.clone(),
-                                    distro: None,
-                                    dry_run: false,
-                                },
-                            });
-                        }
-
-                        if let Some(ref distro) = candidate.distro_name
-                            && ui_kit::secondary_button(
-                                ui,
-                                &format!("Set Sparse ({distro})"),
-                                caps.process_elevated && !busy,
-                                tokens,
-                            )
-                            .clicked()
-                        {
-                            pending = Some(ConfirmAction::ApplyOptimizer {
-                                title: "Enable Sparse VHDX + Compact".to_string(),
-                                target_path: target.clone(),
-                                detail: format!(
-                                    "Will shut down WSL, enable lasting sparse mode for '{distro}' (wsl --manage --set-sparse), then compact the disk."
-                                ),
-                                action: OptimizerAction::CompactVhdx {
-                                    path: candidate.path.clone(),
-                                    distro: Some(distro.clone()),
-                                    dry_run: false,
-                                },
-                            });
-                        }
-
-                        if ui_kit::secondary_button(ui, "Simulation", !busy, tokens).clicked() {
-                            pending = Some(ConfirmAction::ApplyOptimizer {
-                                title: "Simulate Virtual Disk Compaction".to_string(),
-                                target_path: target,
-                                detail: "Reports what would be done without shutting down WSL or touching the disk.".to_string(),
-                                action: OptimizerAction::CompactVhdx {
-                                    path: candidate.path.clone(),
-                                    distro: candidate.distro_name.clone(),
-                                    dry_run: true,
-                                },
-                            });
-                        }
-                    });
-                });
+                let mut buttons = vec![RowButton::secondary(
+                    "Simulation",
+                    !busy,
+                    ConfirmAction::ApplyOptimizer {
+                        title: "Simulate Virtual Disk Compaction".to_string(),
+                        target_path: target.clone(),
+                        detail: "Reports what would be done without shutting down WSL or touching the disk.".to_string(),
+                        action: OptimizerAction::CompactVhdx {
+                            path: candidate.path.clone(),
+                            distro: candidate.distro_name.clone(),
+                            dry_run: true,
+                        },
+                    },
+                )];
+                if let Some(ref distro) = candidate.distro_name {
+                    buttons.push(RowButton::secondary(
+                        format!("Set Sparse ({distro})"),
+                        caps.process_elevated && !busy,
+                        ConfirmAction::ApplyOptimizer {
+                            title: "Enable Sparse VHDX + Compact".to_string(),
+                            target_path: target.clone(),
+                            detail: format!(
+                                "Will shut down WSL, enable lasting sparse mode for '{distro}' (wsl --manage --set-sparse), then compact the disk."
+                            ),
+                            action: OptimizerAction::CompactVhdx {
+                                path: candidate.path.clone(),
+                                distro: Some(distro.clone()),
+                                dry_run: false,
+                            },
+                        },
+                    ));
+                }
+                buttons.push(RowButton::primary(
+                    "Compact (diskpart)",
+                    caps.process_elevated && !busy,
+                    ConfirmAction::ApplyOptimizer {
+                        title: "Compact Virtual Disk".to_string(),
+                        target_path: target,
+                        detail: format!(
+                            "Will shut down WSL, verify no process locks, and run diskpart compact on {}.",
+                            candidate.path.display()
+                        ),
+                        action: OptimizerAction::CompactVhdx {
+                            path: candidate.path.clone(),
+                            distro: None,
+                            dry_run: false,
+                        },
+                    },
+                ));
+                let clicked = ui_kit::row_with_buttons(
+                    ui,
+                    tokens,
+                    |ui| {
+                        ui.strong(RichText::new(&file_name).color(tokens.text_primary));
+                        let kind = format!("{:?}", candidate.kind);
+                        ui_kit::pill_badge(ui, &kind, tokens.info, tokens);
+                    },
+                    buttons,
+                );
+                if clicked.is_some() {
+                    pending = clicked;
+                }
 
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
@@ -445,49 +437,48 @@ fn render_wof_card(
         // CompactOS subcard
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong("CompactOS (Operating System Compression)");
-                let (label, col) = match state.compact_os_state {
-                    Some(true) => ("ENABLED", tokens.success),
-                    Some(false) => ("DISABLED", tokens.warning),
-                    None if state.is_probing_optimizers => ("PROBING...", tokens.text_muted),
-                    None => ("UNKNOWN", tokens.text_secondary),
-                };
-                ui_kit::pill_badge(ui, label, col, tokens);
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let enabled = caps.system_tunables && !busy;
-                    let offer_disable = state.compact_os_state != Some(false);
-                    let offer_enable = state.compact_os_state != Some(true);
-                    if offer_disable
-                        && ui_kit::secondary_button(ui, "Disable CompactOS", enabled, tokens)
-                            .clicked()
-                    {
-                        confirm_system_intent(
-                            state,
-                            "Disable CompactOS",
-                            "Decompresses Windows system files (takes several minutes; uses ~2-4 GB more space).".to_string(),
-                            OptimizerIntent::SetCompactOs { enable: false },
-                        );
-                    }
-                    if offer_enable
-                        && ui_kit::primary_button(
-                            ui,
-                            "Enable CompactOS (~2-4 GB free)",
-                            enabled,
-                            tokens,
-                        )
-                        .clicked()
-                    {
-                        confirm_system_intent(
-                            state,
-                            "Enable CompactOS",
-                            "Compresses Windows system files with XPRESS (takes several minutes; reversible).".to_string(),
-                            OptimizerIntent::SetCompactOs { enable: true },
-                        );
-                    }
-                });
-            });
+            let enabled = caps.system_tunables && !busy;
+            let mut buttons = Vec::new();
+            if state.compact_os_state != Some(true) {
+                buttons.push(RowButton::primary(
+                    "Enable CompactOS (~2-4 GB free)",
+                    enabled,
+                    system_intent(
+                        "Enable CompactOS",
+                        "Compresses Windows system files with XPRESS (takes several minutes; reversible).".to_string(),
+                        OptimizerIntent::SetCompactOs { enable: true },
+                    ),
+                ));
+            }
+            if state.compact_os_state != Some(false) {
+                buttons.push(RowButton::secondary(
+                    "Disable CompactOS",
+                    enabled,
+                    system_intent(
+                        "Disable CompactOS",
+                        "Decompresses Windows system files (takes several minutes; uses ~2-4 GB more space).".to_string(),
+                        OptimizerIntent::SetCompactOs { enable: false },
+                    ),
+                ));
+            }
+            let clicked = ui_kit::row_with_buttons(
+                ui,
+                tokens,
+                |ui| {
+                    ui.strong("CompactOS (Operating System Compression)");
+                    let (label, col) = match state.compact_os_state {
+                        Some(true) => ("ENABLED", tokens.success),
+                        Some(false) => ("DISABLED", tokens.warning),
+                        None if state.is_probing_optimizers => ("PROBING...", tokens.text_muted),
+                        None => ("UNKNOWN", tokens.text_secondary),
+                    };
+                    ui_kit::pill_badge(ui, label, col, tokens);
+                },
+                buttons,
+            );
+            if clicked.is_some() {
+                state.confirm_modal = clicked;
+            }
             admin_hint(ui, state, worker, caps, tokens);
         });
 
@@ -685,51 +676,59 @@ fn render_tunables_card(
         // Hiberfile
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong("Hibernation (hiberfil.sys)");
-                if let Some(bytes) = tunables.hiberfil_bytes {
-                    ui_kit::pill_badge(ui, &fmt_bytes(bytes), tokens.info, tokens);
-                } else {
-                    ui_kit::pill_badge(ui, "Disabled (0 B)", tokens.text_muted, tokens);
-                }
-
-                if tunables.is_laptop_battery_present {
-                    ui_kit::pill_badge(ui, "Battery detected", tokens.warning, tokens);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let battery_note = if tunables.is_laptop_battery_present {
-                        " This device has a battery: without hibernation, a fully drained battery loses unsaved work."
+            let battery_note = if tunables.is_laptop_battery_present {
+                " This device has a battery: without hibernation, a fully drained battery loses unsaved work."
+            } else {
+                ""
+            };
+            let clicked = ui_kit::row_with_buttons(
+                ui,
+                tokens,
+                |ui| {
+                    ui.strong("Hibernation (hiberfil.sys)");
+                    if let Some(bytes) = tunables.hiberfil_bytes {
+                        ui_kit::pill_badge(ui, &fmt_bytes(bytes), tokens.info, tokens);
                     } else {
-                        ""
-                    };
-                    if ui_kit::secondary_button(ui, "Off", enabled, tokens).clicked() {
-                        confirm_system_intent(
-                            state,
-                            "Turn Off Hibernation",
-                            format!("Deletes hiberfil.sys and disables hibernation and Fast Startup (powercfg /h off).{battery_note}"),
-                            OptimizerIntent::SetHiberfile { mode: HiberfileMode::Off },
-                        );
+                        ui_kit::pill_badge(ui, "Disabled (0 B)", tokens.text_muted, tokens);
                     }
-                    if ui_kit::secondary_button(ui, "Reduced (~20% RAM)", enabled, tokens).clicked()
-                    {
-                        confirm_system_intent(
-                            state,
-                            "Reduce Hibernation File",
-                            "Keeps Fast Startup but removes full hibernation (powercfg /h /type reduced).".to_string(),
-                            OptimizerIntent::SetHiberfile { mode: HiberfileMode::Reduced },
-                        );
+
+                    if tunables.is_laptop_battery_present {
+                        ui_kit::pill_badge(ui, "Battery detected", tokens.warning, tokens);
                     }
-                    if ui_kit::secondary_button(ui, "Full", enabled, tokens).clicked() {
-                        confirm_system_intent(
-                            state,
+                },
+                vec![
+                    RowButton::secondary(
+                        "Full",
+                        enabled,
+                        system_intent(
                             "Full Hibernation",
                             "Restores full hibernation (powercfg /h /type full); uses more disk space.".to_string(),
                             OptimizerIntent::SetHiberfile { mode: HiberfileMode::Full },
-                        );
-                    }
-                });
-            });
+                        ),
+                    ),
+                    RowButton::secondary(
+                        "Reduced (~20% RAM)",
+                        enabled,
+                        system_intent(
+                            "Reduce Hibernation File",
+                            "Keeps Fast Startup but removes full hibernation (powercfg /h /type reduced).".to_string(),
+                            OptimizerIntent::SetHiberfile { mode: HiberfileMode::Reduced },
+                        ),
+                    ),
+                    RowButton::secondary(
+                        "Off",
+                        enabled,
+                        system_intent(
+                            "Turn Off Hibernation",
+                            format!("Deletes hiberfil.sys and disables hibernation and Fast Startup (powercfg /h off).{battery_note}"),
+                            OptimizerIntent::SetHiberfile { mode: HiberfileMode::Off },
+                        ),
+                    ),
+                ],
+            );
+            if clicked.is_some() {
+                state.confirm_modal = clicked;
+            }
         });
 
         ui.add_space(6.0);
@@ -737,52 +736,59 @@ fn render_tunables_card(
         // VSS Shadow Storage
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong(format!("VSS Shadow Storage ({drive})"));
-                match (tunables.vss_used_bytes, tunables.vss_max_bytes) {
-                    (None, None) => {
-                        ui_kit::pill_badge(ui, "Usage unknown", tokens.text_muted, tokens);
-                    }
-                    (used, max) => {
-                        if let Some(used) = used {
-                            ui_kit::pill_badge(
-                                ui,
-                                &format!("Used: {}", fmt_bytes(used)),
-                                tokens.info,
-                                tokens,
-                            );
+            let clicked = ui_kit::row_with_buttons(
+                ui,
+                tokens,
+                |ui| {
+                    ui.strong(format!("VSS Shadow Storage ({drive})"));
+                    match (tunables.vss_used_bytes, tunables.vss_max_bytes) {
+                        (None, None) => {
+                            ui_kit::pill_badge(ui, "Usage unknown", tokens.text_muted, tokens);
                         }
-                        if let Some(max) = max {
-                            ui_kit::pill_badge(
-                                ui,
-                                &format!("Max: {}", fmt_bytes(max)),
-                                tokens.text_secondary,
-                                tokens,
-                            );
+                        (used, max) => {
+                            if let Some(used) = used {
+                                ui_kit::pill_badge(
+                                    ui,
+                                    &format!("Used: {}", fmt_bytes(used)),
+                                    tokens.info,
+                                    tokens,
+                                );
+                            }
+                            if let Some(max) = max {
+                                ui_kit::pill_badge(
+                                    ui,
+                                    &format!("Max: {}", fmt_bytes(max)),
+                                    tokens.text_secondary,
+                                    tokens,
+                                );
+                            }
                         }
                     }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui_kit::danger_button(ui, "Prune Oldest", enabled, tokens).clicked() {
-                        confirm_system_intent(
-                            state,
-                            "Delete Oldest Shadow Copy",
-                            format!("Permanently deletes the oldest System Restore / shadow copy on {drive}. It cannot be recovered."),
-                            OptimizerIntent::VssPruneOldest { drive: drive.clone() },
-                        );
-                    }
-
-                    if ui_kit::secondary_button(ui, "Set Cap (5%)", enabled, tokens).clicked() {
-                        confirm_system_intent(
-                            state,
+                },
+                vec![
+                    RowButton::secondary(
+                        "Set Cap (5%)",
+                        enabled,
+                        system_intent(
                             "Cap Shadow Storage",
                             format!("Limits shadow storage on {drive} to 5% of the volume. Windows deletes the oldest restore points that do not fit."),
                             OptimizerIntent::VssResize { drive: drive.clone(), max_percent: 5 },
-                        );
-                    }
-                });
-            });
+                        ),
+                    ),
+                    RowButton::danger(
+                        "Prune Oldest",
+                        enabled,
+                        system_intent(
+                            "Delete Oldest Shadow Copy",
+                            format!("Permanently deletes the oldest System Restore / shadow copy on {drive}. It cannot be recovered."),
+                            OptimizerIntent::VssPruneOldest { drive: drive.clone() },
+                        ),
+                    ),
+                ],
+            );
+            if clicked.is_some() {
+                state.confirm_modal = clicked;
+            }
         });
 
         ui.add_space(6.0);
@@ -790,50 +796,52 @@ fn render_tunables_card(
         // Reserved Storage
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong("Windows Reserved Storage (~7 GB)");
-                let (badge_txt, badge_col) = match tunables.reserved_storage_enabled {
-                    Some(true) => ("ENABLED", tokens.success),
-                    Some(false) => ("DISABLED", tokens.text_secondary),
-                    None => ("UNKNOWN", tokens.text_muted),
-                };
-                ui_kit::pill_badge(ui, badge_txt, badge_col, tokens);
+            let can_change = enabled && !tunables.servicing_busy;
+            let current = tunables.reserved_storage_enabled;
+            let mut buttons = Vec::new();
+            if current != Some(true) {
+                buttons.push(RowButton::secondary(
+                    "Enable",
+                    can_change,
+                    system_intent(
+                        "Enable Reserved Storage",
+                        "Lets Windows reserve ~7 GB for updates again.".to_string(),
+                        OptimizerIntent::SetReservedStorage { enabled: true },
+                    ),
+                ));
+            }
+            if current != Some(false) {
+                buttons.push(RowButton::secondary(
+                    "Disable (~7 GB free)",
+                    can_change,
+                    system_intent(
+                        "Disable Reserved Storage",
+                        "Frees the ~7 GB Windows keeps for updates (DISM /Set-ReservedStorageState). Updates may then need free space you provide.".to_string(),
+                        OptimizerIntent::SetReservedStorage { enabled: false },
+                    ),
+                ));
+            }
+            let clicked = ui_kit::row_with_buttons(
+                ui,
+                tokens,
+                |ui| {
+                    ui.strong("Windows Reserved Storage (~7 GB)");
+                    let (badge_txt, badge_col) = match current {
+                        Some(true) => ("ENABLED", tokens.success),
+                        Some(false) => ("DISABLED", tokens.text_secondary),
+                        None => ("UNKNOWN", tokens.text_muted),
+                    };
+                    ui_kit::pill_badge(ui, badge_txt, badge_col, tokens);
 
-                if tunables.servicing_busy {
-                    ui_kit::pill_badge(ui, "Windows servicing busy", tokens.danger, tokens);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let can_change = enabled && !tunables.servicing_busy;
-                    let current = tunables.reserved_storage_enabled;
-                    if current != Some(false)
-                        && ui_kit::secondary_button(
-                            ui,
-                            "Disable (~7 GB free)",
-                            can_change,
-                            tokens,
-                        )
-                        .clicked()
-                    {
-                        confirm_system_intent(
-                            state,
-                            "Disable Reserved Storage",
-                            "Frees the ~7 GB Windows keeps for updates (DISM /Set-ReservedStorageState). Updates may then need free space you provide.".to_string(),
-                            OptimizerIntent::SetReservedStorage { enabled: false },
-                        );
+                    if tunables.servicing_busy {
+                        ui_kit::pill_badge(ui, "Windows servicing busy", tokens.danger, tokens);
                     }
-                    if current != Some(true)
-                        && ui_kit::secondary_button(ui, "Enable", can_change, tokens).clicked()
-                    {
-                        confirm_system_intent(
-                            state,
-                            "Enable Reserved Storage",
-                            "Lets Windows reserve ~7 GB for updates again.".to_string(),
-                            OptimizerIntent::SetReservedStorage { enabled: true },
-                        );
-                    }
-                });
-            });
+                },
+                buttons,
+            );
+            if clicked.is_some() {
+                state.confirm_modal = clicked;
+            }
         });
     });
 }
@@ -872,69 +880,78 @@ fn render_cloud_card(ui: &mut egui::Ui, state: &mut AppState, busy: bool, tokens
             .iter()
             .map(|c| c.allocated_bytes)
             .sum();
-        ui.horizontal(|ui| {
-            ui_kit::pill_badge(
-                ui,
-                &format!(
-                    "{} candidates · {} reclaimable",
-                    state.cloud_candidates.len(),
+        let dehydrate_all = ui_kit::row_with_buttons(
+            ui,
+            tokens,
+            |ui| {
+                ui_kit::pill_badge(
+                    ui,
+                    &format!(
+                        "{} candidates · {} reclaimable",
+                        state.cloud_candidates.len(),
+                        fmt_bytes(total_cloud_bytes)
+                    ),
+                    tokens.accent,
+                    tokens,
+                );
+            },
+            vec![RowButton::primary("Dehydrate All In-Sync", !busy, ())],
+        );
+        if dehydrate_all.is_some() {
+            let paths: Vec<PathBuf> = state
+                .cloud_candidates
+                .iter()
+                .map(|c| c.path.clone())
+                .collect();
+            pending = Some(ConfirmAction::ApplyOptimizer {
+                title: "Dehydrate Cloud Files".to_string(),
+                target_path: format!("{} file(s)", paths.len()),
+                detail: format!(
+                    "Releases the local copy of {} in-sync cloud file(s) ({}). They stay available online and download again on open. Pinned or changed files are skipped.",
+                    paths.len(),
                     fmt_bytes(total_cloud_bytes)
                 ),
-                tokens.accent,
-                tokens,
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui_kit::primary_button(ui, "Dehydrate All In-Sync", !busy, tokens).clicked() {
-                    let paths: Vec<PathBuf> =
-                        state.cloud_candidates.iter().map(|c| c.path.clone()).collect();
-                    pending = Some(ConfirmAction::ApplyOptimizer {
-                        title: "Dehydrate Cloud Files".to_string(),
-                        target_path: format!("{} file(s)", paths.len()),
-                        detail: format!(
-                            "Releases the local copy of {} in-sync cloud file(s) ({}). They stay available online and download again on open. Pinned or changed files are skipped.",
-                            paths.len(),
-                            fmt_bytes(total_cloud_bytes)
-                        ),
-                        action: OptimizerAction::DehydrateCloudFiles {
-                            paths,
-                            dry_run: false,
-                        },
-                    });
-                }
+                action: OptimizerAction::DehydrateCloudFiles {
+                    paths,
+                    dry_run: false,
+                },
             });
-        });
+        }
 
         ui.add_space(6.0);
         ui_kit::inset_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for c in state.cloud_candidates.iter().take(5) {
-                ui.horizontal(|ui| {
-                    ui.strong(c.path.file_name().unwrap_or_default().to_string_lossy());
-                    ui.label(
-                        RichText::new(format!(
+                let dehydrate = ui_kit::row_with_buttons(
+                    ui,
+                    tokens,
+                    |ui| {
+                        ui.strong(c.path.file_name().unwrap_or_default().to_string_lossy());
+                        let details = RichText::new(format!(
                             "{} · {}d old",
                             fmt_bytes(c.allocated_bytes),
                             c.days_since_access
                         ))
                         .monospace()
                         .size(12.0)
-                        .color(tokens.text_secondary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui_kit::secondary_button(ui, "Dehydrate", !busy, tokens).clicked() {
-                            pending = Some(ConfirmAction::ApplyOptimizer {
-                                title: "Dehydrate Cloud File".to_string(),
-                                target_path: c.path.display().to_string(),
-                                detail: "Releases the local copy; the file stays available online."
-                                    .to_string(),
-                                action: OptimizerAction::DehydrateCloudFiles {
-                                    paths: vec![c.path.clone()],
-                                    dry_run: false,
-                                },
-                            });
-                        }
+                        .color(tokens.text_secondary);
+                        // Moves to the next line as a whole when the file name is long.
+                        ui.add(egui::Label::new(details).extend());
+                    },
+                    vec![RowButton::secondary("Dehydrate", !busy, ())],
+                );
+                if dehydrate.is_some() {
+                    pending = Some(ConfirmAction::ApplyOptimizer {
+                        title: "Dehydrate Cloud File".to_string(),
+                        target_path: c.path.display().to_string(),
+                        detail: "Releases the local copy; the file stays available online."
+                            .to_string(),
+                        action: OptimizerAction::DehydrateCloudFiles {
+                            paths: vec![c.path.clone()],
+                            dry_run: false,
+                        },
                     });
-                });
+                }
             }
         });
         if let Some(p) = pending {
@@ -973,6 +990,7 @@ fn render_relocation_card(
             ui.set_width(ui.available_width());
             egui::Grid::new("relocate_form_grid")
                 .spacing([10.0, 6.0])
+                .striped(false)
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("Source Folder:")
@@ -1065,30 +1083,30 @@ fn render_relocation_card(
                         );
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui_kit::pill_badge(
-                            ui,
-                            &format!(
-                                "{} files · {}",
-                                fmt_count(rec.file_count),
-                                fmt_bytes(rec.bytes_moved)
-                            ),
-                            tokens.text_secondary,
-                            tokens,
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui_kit::danger_button(ui, "Undo Relocation...", !busy, tokens)
-                                .clicked()
-                            {
-                                pending = Some(ConfirmAction::UndoRelocation {
-                                    id: rec.id.clone(),
-                                    source: rec.source_path.clone(),
-                                    target: rec.target_path.clone(),
-                                });
-                            }
+                    let undo = ui_kit::row_with_buttons(
+                        ui,
+                        tokens,
+                        |ui| {
+                            ui_kit::pill_badge(
+                                ui,
+                                &format!(
+                                    "{} files · {}",
+                                    fmt_count(rec.file_count),
+                                    fmt_bytes(rec.bytes_moved)
+                                ),
+                                tokens.text_secondary,
+                                tokens,
+                            );
+                        },
+                        vec![RowButton::danger("Undo Relocation...", !busy, ())],
+                    );
+                    if undo.is_some() {
+                        pending = Some(ConfirmAction::UndoRelocation {
+                            id: rec.id.clone(),
+                            source: rec.source_path.clone(),
+                            target: rec.target_path.clone(),
                         });
-                    });
+                    }
                 });
                 ui.add_space(4.0);
             }

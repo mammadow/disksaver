@@ -6,6 +6,12 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Badges on the Optimize tab no longer cover the buttons next to them in a small window. The buttons
+  move to their own line when there is not enough room, for example "Enable" in the "Windows
+  Reserved Storage" row.
+
 ## [0.2.0] - 2026-12-23
 
 This version fixes several ways to lose data and closes gaps around the administrator helper.
