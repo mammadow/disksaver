@@ -327,7 +327,7 @@ fn delete_handle(handle: HANDLE, basic_attrs: u32) -> std::result::Result<(), De
                 };
             }
 
-            let disp_legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let disp_legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: handle was opened with DELETE rights; disp_legacy is a valid struct.
             let res3 = unsafe {
                 SetFileInformationByHandle(
