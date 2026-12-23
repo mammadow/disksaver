@@ -6,8 +6,24 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Changed
+
+- Updated the libraries DiskSaver is built with, among them the window toolkit, SQLite, and `zstd`.
+
 ### Fixed
 
+- Files that Windows compressed (`compact /exe`, CompactOS, or "Compress Folder" on the Optimize tab)
+  show their real size in scans without administrator rights. They were listed as 0 bytes. They also
+  have the `WOF` mark now, and compression skips them.
+- With administrator rights, small or nearly empty NTFS drives use the fast `$MFT` scan. The check
+  after the scan counted space that Windows only reserves, rejected the correct result, and scanned
+  the folders one by one instead.
+- A sample of a video no longer replaces the sample of another video with the same name in a
+  different folder. Opening the first sample could show the wrong video.
+- Long file names in the Explore map end in "…". Both ends used to be cut off.
+- An empty list on the Cleanup tab says why it is empty.
 - Nothing is cut off or covered any more in a window of the smallest or the default width:
   - Overview: the drive cards continue on the next line. They used to push the "Find Space" and
     "Explore →" buttons out of the window. Long titles in "Find Space" wrap, so that the buttons
@@ -108,6 +124,7 @@ App and tray:
 First public release: `$MFT` and Win32 scanners, reclaim ledger, safe cleanup with audit journal,
 storage optimizers, insights, video compressor, desktop app, elevated helper, and tray agent.
 
-[Unreleased]: https://github.com/mammadow/disksaver/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/mammadow/disksaver/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/mammadow/disksaver/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mammadow/disksaver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mammadow/disksaver/releases/tag/v0.1.0

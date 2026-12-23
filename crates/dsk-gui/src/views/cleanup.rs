@@ -60,6 +60,18 @@ impl CleanupViewState {
     }
 }
 
+/// Why the list of rules is empty. `plan_empty` means that the scan itself has nothing to clean, not
+/// that the tier, category, or search text hides it.
+fn no_rules_text(plan_empty: bool, tier: Option<RuleTier>) -> &'static str {
+    match (plan_empty, tier) {
+        (false, _) => "No rule matches the tier, category, and search text above.",
+        (true, Some(RuleTier::Safe)) => {
+            "Nothing safe to clean in this scan. The other tiers may list more."
+        }
+        (true, _) => "Nothing to clean in this scan.",
+    }
+}
+
 fn tier_color(tier: RuleTier, tokens: &ThemeTokens) -> Color32 {
     match tier {
         RuleTier::Safe => tokens.success,
@@ -430,6 +442,15 @@ pub fn render(
                             .max_height((body_h - 60.0).max(60.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if filtered_rules.is_empty() {
+                                    ui.label(
+                                        RichText::new(no_rules_text(
+                                            plan.rules.is_empty(),
+                                            view_state.selected_tier_filter,
+                                        ))
+                                        .color(tokens.text_muted),
+                                    );
+                                }
                                 for (idx, rule) in filtered_rules.iter().enumerate() {
                                     let mut is_checked =
                                         state.selected_rules.contains(&rule.rule_id);
@@ -881,5 +902,12 @@ mod tests {
             ..CleanupViewState::default()
         };
         assert_eq!(all.plan_max_tier(), RuleTier::Advanced);
+    }
+
+    #[test]
+    fn empty_rule_list_says_whether_a_filter_hides_rules() {
+        assert!(no_rules_text(false, None).contains("matches"));
+        assert!(no_rules_text(true, Some(RuleTier::Safe)).contains("other tiers"));
+        assert!(!no_rules_text(true, None).contains("other tiers"));
     }
 }

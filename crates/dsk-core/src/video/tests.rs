@@ -716,6 +716,21 @@ fn real_ffmpeg_hold_swaps_in_place_and_purge_needs_an_intact_replacement() {
 }
 
 #[test]
+fn samples_of_videos_with_the_same_name_do_not_share_a_file() {
+    let name = |path: &str| {
+        super::compress::sample_file_name(Path::new(path), TargetCodec::Av1, Quality::Balanced)
+    };
+    let first = name(r"D:\2024\clip.mp4");
+    assert_ne!(first, name(r"D:\2025\clip.mp4"));
+    assert_ne!(first, name(r"D:\2024\clip.mkv"));
+    assert_eq!(first, name(r"d:\2024\CLIP.mp4").replace("CLIP", "clip"));
+    assert!(
+        first.starts_with("clip-") && first.ends_with(".mkv"),
+        "{first}"
+    );
+}
+
+#[test]
 fn real_ffmpeg_sample_reports_size_and_quality() {
     let Some((dir, clip)) = make_clip("sample-src.mp4", 8) else {
         eprintln!("ffmpeg or a test encoder is not available; skipping");

@@ -1198,6 +1198,23 @@ pub fn sample_dir() -> PathBuf {
     std::env::temp_dir().join("DiskSaver").join("video-samples")
 }
 
+/// Name of the sample of `path` inside [`sample_dir`]. All samples share that folder, so the name
+/// carries a hash of the full path: videos with the same name in different folders stay apart, and
+/// a new sample of the same video replaces the old one.
+pub(super) fn sample_file_name(path: &Path, codec: TargetCodec, quality: Quality) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    let full = normalize_win_path_str(path);
+    let id = xxhash_rust::xxh3::xxh3_64(full.as_bytes()) as u32;
+    format!(
+        "{stem}-{id:08x}.sample-{}-{}.mkv",
+        codec.tag(),
+        quality.tag()
+    )
+}
+
 /// Encodes `seconds` of `path` starting at `at` (default: the middle) and scores it.
 pub fn sample_video(
     engine: &VideoEngine,
@@ -1227,15 +1244,7 @@ pub fn sample_video(
         .clamp(0.0, (d - secs).max(0.0));
     let dir = sample_dir();
     fs::create_dir_all(&dir)?;
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "video".into());
-    let out = dir.join(format!(
-        "{stem}.sample-{}-{}.mkv",
-        enc.kind.codec().tag(),
-        opts.quality.tag()
-    ));
+    let out = dir.join(sample_file_name(path, enc.kind.codec(), opts.quality));
     let input_opts = vec![
         "-ss".to_string(),
         format!("{start:.3}"),

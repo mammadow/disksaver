@@ -50,8 +50,8 @@ a download, compare its hash with `SHA256SUMS.txt`, or let the
 later):
 
 ```powershell
-Get-FileHash .\disksaver-v0.2.0-windows-x86_64.zip -Algorithm SHA256
-gh attestation verify .\disksaver-v0.2.0-windows-x86_64.zip --repo mammadow/disksaver
+Get-FileHash .\disksaver-v0.2.1-windows-x86_64.zip -Algorithm SHA256
+gh attestation verify .\disksaver-v0.2.1-windows-x86_64.zip --repo mammadow/disksaver
 ```
 
 Some features need administrator rights. To use them from a normal window (`--use-helper`), or on a

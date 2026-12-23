@@ -12,6 +12,7 @@ use windows::Win32::System::Threading::{
 use windows::core::PCWSTR;
 
 use crate::error::{DskError, Result};
+use crate::index::NodeFlags;
 use crate::win::process::{hidden_command, hidden_command_with_flags};
 use crate::win::util::{HandleGuard, path_to_wide_null, to_wide};
 use crate::win::volume::system32_dir;
@@ -63,6 +64,15 @@ pub fn allocated_file_size(path: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(((high as u64) << 32) | (low as u64))
+}
+
+/// True when the numbers of a file mean that Windows compressed it through WOF (`compact /exe`,
+/// CompactOS). The filter hides the reparse point, the sparse flag, and the stream with the
+/// compressed data, so the file looks ordinary, except that it takes less space than its length.
+pub(crate) fn looks_wof_compressed(flags: NodeFlags, logical: u64, stored: u64) -> bool {
+    stored > 0
+        && stored < logical
+        && !flags.intersects(NodeFlags::COMPRESSED | NodeFlags::SPARSE | NodeFlags::REPARSE)
 }
 
 /// WOF compression algorithm options supported by Windows (§8.1).

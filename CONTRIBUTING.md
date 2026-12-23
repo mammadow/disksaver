@@ -23,7 +23,7 @@ Shared dependency versions live in the root `Cargo.toml` under `[workspace.depen
 
 ### Optional: Elevated `$MFT` Equivalence Tests
 
-Raw `$MFT` sector-reading equivalence tests use a disposable 2 GiB NTFS VHDX fixture and require an **elevated Administrator PowerShell prompt**:
+CI runs these tests for every pull request ("Administrator Tests"). To run them on your own PC: raw `$MFT` sector-reading equivalence tests use a disposable 2 GiB NTFS VHDX fixture and require an **elevated Administrator PowerShell prompt**:
 
 ```powershell
 # 1. Create, format, and populate a temporary NTFS fixture at R:\

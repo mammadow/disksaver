@@ -55,6 +55,7 @@ impl Default for ScanOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageCheck {
     pub scanned_alloc: u64,
+    /// Space given to files and NTFS's own data, without the space Windows only reserves.
     pub volume_used: u64,
     pub diff_pct: f64,
 }
@@ -131,12 +132,14 @@ fn execute_mft(
     let handle = open_volume(root)?;
     let boot = handle.boot_sector()?;
     let layout = read_mft_layout(&handle, &boot)?;
+    let volume_used = handle
+        .ntfs_allocated_bytes()
+        .unwrap_or_else(|_| vol.total_bytes.saturating_sub(vol.free_bytes));
     let out = scan_mft(&handle, &layout, progress, cancel)?;
     let skipped = out.skipped;
     let index = assemble(out, vol.clone());
 
     let scanned_alloc = index.total_allocated(ROOT);
-    let volume_used = vol.total_bytes.saturating_sub(vol.free_bytes);
     let diff_pct = calculate_diff_pct(scanned_alloc, volume_used);
 
     Ok((

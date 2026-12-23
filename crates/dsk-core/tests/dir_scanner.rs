@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use dsk_core::error::DskError;
 use dsk_core::index::{Index, NodeFlags, NodeId, ROOT};
 use dsk_core::volume::VolumeInfo;
+use dsk_core::win::wof::{WofAlgorithm, allocated_file_size, apply_compact_exe_compression_batch};
 use dsk_core::win::{DirScanOptions, scan_dirs, volume_info};
 use tempfile::TempDir;
 
@@ -287,4 +288,32 @@ fn root_path_with_trailing_slash_scanned() {
 
     assert_eq!(out.skipped, 0);
     assert_eq!(out.index.file_count(ROOT), 2);
+}
+
+/// Windows lists a file compressed with `compact /exe` as an ordinary file that takes no space.
+#[test]
+fn wof_compressed_file_has_its_real_size() {
+    let tmp = new_temp_dir();
+    let path = tmp.path().join("wof.txt");
+    let logical = 1usize << 20;
+    let text = b"The quick brown fox jumps over the lazy dog.\n";
+    let data: Vec<u8> = text.iter().copied().cycle().take(logical).collect();
+    std::fs::write(&path, data).unwrap();
+    apply_compact_exe_compression_batch(std::slice::from_ref(&path), WofAlgorithm::Lzx).unwrap();
+    let stored = allocated_file_size(&path).unwrap();
+    if stored >= logical as u64 {
+        eprintln!("skipped: this volume does not support WOF compression");
+        return;
+    }
+
+    let vol = get_c_volume();
+    let cluster = vol.cluster_size;
+    let opts = DirScanOptions::for_volume(&vol);
+    let out = scan_dirs(tmp.path(), vol, &opts, &|_| {}, &AtomicBool::new(false)).unwrap();
+    let ix = out.index;
+    let f = child(&ix, ROOT, "wof.txt");
+    assert!(stored > 0);
+    assert_eq!(ix.allocated(f), round_up(stored, cluster));
+    assert_eq!(ix.logical(f), logical as u64);
+    assert!(ix.flags(f).contains(NodeFlags::WOF), "{:?}", ix.flags(f));
 }

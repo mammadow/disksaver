@@ -17,8 +17,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows::Win32::System::Ioctl::{
-    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-    STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, FSCTL_GET_NTFS_VOLUME_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
+    NTFS_VOLUME_DATA_BUFFER, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+    StorageDeviceSeekPenaltyProperty,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -370,6 +371,31 @@ impl VolumeHandle {
         let mut buf = [0u8; 4096];
         self.read_at(0, &mut buf)?;
         parse_boot_sector(&buf).map_err(Into::into)
+    }
+
+    /// Bytes in the clusters that NTFS has given to files and to its own data. `total - free` of
+    /// [`VolumeInfo`] is larger, because Windows also takes the clusters that it only reserves
+    /// (for example for updates) off the free space.
+    pub fn ntfs_allocated_bytes(&self) -> Result<u64> {
+        let mut data = NTFS_VOLUME_DATA_BUFFER::default();
+        let mut bytes_returned = 0u32;
+        // SAFETY: `self.handle` is an open volume handle, and `data` is a valid, writable buffer of
+        // the size passed with it.
+        unsafe {
+            DeviceIoControl(
+                self.handle,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                None,
+                0,
+                Some(&mut data as *mut _ as *mut c_void),
+                core::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+        }
+        .map_err(|e| win32_err("FSCTL_GET_NTFS_VOLUME_DATA", e))?;
+        let clusters = data.TotalClusters.saturating_sub(data.FreeClusters).max(0) as u64;
+        Ok(clusters.saturating_mul(u64::from(data.BytesPerCluster)))
     }
 }
 
