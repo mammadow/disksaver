@@ -656,6 +656,28 @@ fn dehydrate_batch_with(
     Ok(summary)
 }
 
+/// What a [`WorkerJob::LoadHistory`] sends, in this order. `items` are the entries of the selected
+/// run.
+///
+/// The run list and an error end the job. After that the app draws only on input, so anything sent
+/// later would stay invisible until the mouse moves.
+fn history_results(
+    runs: Vec<JournalRunRecord>,
+    items: Option<(String, dsk_core::Result<Vec<JournalEntryRecord>>)>,
+) -> Vec<WorkerEvent> {
+    match items {
+        None => vec![WorkerEvent::HistoryLoaded(runs)],
+        Some((run_id, Ok(entries))) => vec![
+            WorkerEvent::RunEntriesLoaded { run_id, entries },
+            WorkerEvent::HistoryLoaded(runs),
+        ],
+        Some((run_id, Err(e))) => vec![WorkerEvent::JobError {
+            lane: JobLane::History,
+            message: format!("Failed to load the items of run {run_id}: {e}"),
+        }],
+    }
+}
+
 fn run_job(
     job_id: u64,
     lane: JobLane,
@@ -1062,63 +1084,36 @@ fn run_job(
             selected_run,
         } => {
             let actual_journal_path = journal_path.unwrap_or_else(ActionJournal::default_path);
-            if !actual_journal_path.exists() {
+            let events = if actual_journal_path.exists() {
+                match ActionJournal::open(&actual_journal_path) {
+                    Ok(journal) => match journal.list_runs(limit) {
+                        Ok(runs) => {
+                            let items = selected_run.map(|run_id| {
+                                let entries = journal.get_run_entries(&run_id);
+                                (run_id, entries)
+                            });
+                            history_results(runs, items)
+                        }
+                        Err(e) => vec![WorkerEvent::JobError {
+                            lane,
+                            message: format!("Failed to list history runs: {e}"),
+                        }],
+                    },
+                    Err(e) => vec![WorkerEvent::JobError {
+                        lane,
+                        message: format!("Failed to open journal: {e}"),
+                    }],
+                }
+            } else {
+                let items = selected_run.map(|run_id| (run_id, Ok(Vec::new())));
+                history_results(Vec::new(), items)
+            };
+            for event in events {
                 let _ = tx.send(WorkerMessage {
                     job_id,
                     lane,
-                    event: WorkerEvent::HistoryLoaded(Vec::new()),
+                    event,
                 });
-                if let Some(run_id) = selected_run {
-                    let _ = tx.send(WorkerMessage {
-                        job_id,
-                        lane,
-                        event: WorkerEvent::RunEntriesLoaded {
-                            run_id,
-                            entries: Vec::new(),
-                        },
-                    });
-                }
-                return;
-            }
-            match ActionJournal::open(&actual_journal_path) {
-                Ok(journal) => match journal.list_runs(limit) {
-                    Ok(runs) => {
-                        let _ = tx.send(WorkerMessage {
-                            job_id,
-                            lane,
-                            event: WorkerEvent::HistoryLoaded(runs),
-                        });
-                        if let Some(run_id) = selected_run
-                            && let Ok(entries) = journal.get_run_entries(&run_id)
-                        {
-                            let _ = tx.send(WorkerMessage {
-                                job_id,
-                                lane,
-                                event: WorkerEvent::RunEntriesLoaded { run_id, entries },
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WorkerMessage {
-                            job_id,
-                            lane,
-                            event: WorkerEvent::JobError {
-                                lane,
-                                message: format!("Failed to list history runs: {e}"),
-                            },
-                        });
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(WorkerMessage {
-                        job_id,
-                        lane,
-                        event: WorkerEvent::JobError {
-                            lane,
-                            message: format!("Failed to open journal: {e}"),
-                        },
-                    });
-                }
             }
         }
 
@@ -2079,6 +2074,54 @@ mod tests {
         assert!(got_scan, "Heavy scan completed without interference");
         assert!(got_drives, "Drives refresh completed concurrently");
         assert!(got_history, "History loading completed concurrently");
+    }
+
+    #[test]
+    fn the_items_of_a_run_arrive_before_the_result_that_ends_the_job() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let journal_path = temp.path().join("journal.db");
+        let run = ActionJournal::open(&journal_path)
+            .expect("open journal")
+            .record_manual_recycle(r"C:\", r"C:\test\sample.txt", 4096, 4096)
+            .expect("record manual recycle");
+
+        let mut worker = WorkerHandle::new();
+        worker.spawn_job(WorkerJob::LoadHistory {
+            journal_path: Some(journal_path),
+            limit: 10,
+            selected_run: Some(run.clone()),
+        });
+
+        let mut items = None;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            match worker.poll() {
+                Some(WorkerEvent::RunEntriesLoaded { run_id, entries }) => {
+                    assert_eq!(run_id, run);
+                    items = Some(entries.len());
+                }
+                // The app stops drawing on its own here.
+                Some(WorkerEvent::HistoryLoaded(runs)) => {
+                    assert_eq!(runs.len(), 1);
+                    assert_eq!(items, Some(1), "items before the run list");
+                    return;
+                }
+                Some(other) => panic!("unexpected event: {other:?}"),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("expected HistoryLoaded event");
+    }
+
+    #[test]
+    fn a_failure_to_read_the_items_of_a_run_is_reported() {
+        let error = dsk_core::DskError::Journal("disk I/O error".to_string());
+        let events = history_results(Vec::new(), Some(("run-1".to_string(), Err(error))));
+        let [WorkerEvent::JobError { lane, message }] = events.as_slice() else {
+            panic!("expected one error: {events:?}");
+        };
+        assert_eq!(*lane, JobLane::History);
+        assert!(message.contains("run-1") && message.contains("disk I/O error"));
     }
 
     #[test]

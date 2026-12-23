@@ -19,6 +19,8 @@ All notable changes to DiskSaver are listed here. The format follows
   - The running jobs at the top of the window no longer cover the name of the scanned folder.
   - Collapsed sidebar: the buttons for administrator rights, the theme, and the keyboard shortcuts
     are at the bottom again and no longer cover each other.
+- History shows the items of a run as soon as they are loaded. It could say "Showing 0 items" until
+  the mouse moved. While they load, it now says so, and an error while reading them is reported.
 - History shows a different short ID for every run. Runs of the same weeks all had the same one. The
   full ID is in the tooltip.
 - Badges on the Optimize tab no longer cover the buttons next to them in a small window. The buttons
