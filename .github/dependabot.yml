@@ -5,7 +5,12 @@ updates:
     schedule:
       interval: monthly
     # Compatible updates arrive as one pull request; major versions separately.
+    # A dependency joins the first group it matches, so keep `windows` on top.
     groups:
+      # `windows` exposes types from `windows-core`. With two different versions
+      # of `windows-core` in the build, dsk-core does not compile.
+      windows:
+        patterns: ["windows", "windows-core"]
       cargo-compatible:
         update-types: [minor, patch]
 
@@ -13,6 +18,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # The version of this action is the Rust version it installs. ci.yml pins it
+    # to the minimum supported version, which changes together with
+    # `rust-version` in Cargo.toml, not when a new Rust comes out.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         patterns: ["*"]

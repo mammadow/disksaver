@@ -360,7 +360,7 @@ pub fn build_style(tokens: &ThemeTokens) -> egui::Style {
     visuals.window_fill = tokens.card_bg;
     visuals.faint_bg_color = tokens.row_alt;
     visuals.extreme_bg_color = tokens.inset_bg;
-    visuals.code_bg_color = tokens.inset_bg;
+    visuals.code.bg_color = tokens.inset_bg;
     visuals.override_text_color = Some(tokens.text_primary);
     visuals.weak_text_color = Some(tokens.text_secondary);
     visuals.hyperlink_color = tokens.accent;
@@ -384,7 +384,7 @@ pub fn build_style(tokens: &ThemeTokens) -> egui::Style {
         bg_fill: tokens.accent_soft,
         stroke: Stroke::new(1.0, tokens.accent),
     };
-    visuals.striped = true;
+    visuals.grid.striped = true;
     visuals.slider_trailing_fill = true;
 
     let r = CornerRadius::same(6);
