@@ -74,3 +74,32 @@ jobs:
       # `+1.95` is required: rust-toolchain.toml would otherwise select stable.
       - name: Check workspace on MSRV
         run: cargo +1.95 check --workspace --all-targets --locked
+
+  # Tests that read raw volumes or write protected folders. GitHub's Windows runners have
+  # administrator rights, so they run here on every change instead of only by hand.
+  admin:
+    name: Administrator Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Create the NTFS test volume
+        shell: pwsh
+        run: .\scripts\fixture\new-fixture-vhdx.ps1 -Letter R
+
+      - name: Run the ignored tests
+        run: cargo test -p dsk-core --locked --no-fail-fast -- --ignored
+        env:
+          DSK_FIXTURE: 'R:\'
+
+      - name: Remove the NTFS test volume
+        if: always()
+        shell: pwsh
+        run: .\scripts\fixture\remove-fixture-vhdx.ps1
