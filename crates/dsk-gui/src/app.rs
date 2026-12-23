@@ -3275,12 +3275,13 @@ mod tests {
         );
 
         let mut problems = Vec::new();
-        for (width, system_fonts, sidebar_collapsed) in [
-            (900.0, false, false),
-            (900.0, false, true),
-            (900.0, true, false),
-            (900.0, true, true),
-            (1280.0, true, false),
+        for (width, system_fonts, sidebar_collapsed, elevated) in [
+            (900.0, false, false, false),
+            (900.0, false, true, false),
+            (900.0, true, false, false),
+            (900.0, true, false, true),
+            (900.0, true, true, false),
+            (1280.0, true, false, false),
         ] {
             // High enough to show a whole page.
             let window = Vec2::new(width, 2400.0);
@@ -3289,6 +3290,7 @@ mod tests {
             let mut app = test_app();
             fill_optimize_rows(&mut app, None);
             fill_tabs(&mut app);
+            app.is_elevated = elevated;
             app.state.sidebar_collapsed = sidebar_collapsed;
             for &(tab, subtab) in &pages {
                 app.state.active_tab = tab;
@@ -3298,7 +3300,7 @@ mod tests {
                     let widgets = widgets_on_screen(&ctx, &mut app, window);
                     let case = format!(
                         "{tab:?} {subtab:?}, width={width}, collapsed={sidebar_collapsed}, \
-                         system_fonts={system_fonts}, jobs={jobs}"
+                         system_fonts={system_fonts}, elevated={elevated}, jobs={jobs}"
                     );
                     for (i, widget) in widgets.iter().enumerate() {
                         let text = &widget.text;
@@ -3331,28 +3333,34 @@ mod tests {
     #[test]
     fn sidebar_controls_never_cover_each_other() {
         for (collapsed, sidebar_width) in [(false, 212.0), (true, 60.0)] {
-            let ctx = accessible_context(true);
-            let mut app = test_app();
-            app.state.sidebar_collapsed = collapsed;
-            widgets_on_screen(&ctx, &mut app, Vec2::new(900.0, 600.0));
-            let controls: Vec<Rect> = ctx.viewport(|viewport| {
-                viewport
-                    .prev_pass
-                    .widgets
-                    .layers()
-                    .flat_map(|(_, widgets)| widgets)
-                    .filter(|w| w.sense.senses_click() && w.rect.right() <= sidebar_width)
-                    .map(|w| w.rect)
-                    .collect()
-            });
-            // Seven tabs, the toggle of the sidebar, the theme, the shortcuts and the admin rights.
-            assert!(controls.len() >= 11, "collapsed={collapsed}: {controls:?}");
-            for (i, control) in controls.iter().enumerate() {
-                for other in &controls[i + 1..] {
-                    assert!(
-                        !control.shrink(0.5).intersects(other.shrink(0.5)),
-                        "{control:?} overlaps {other:?} (collapsed={collapsed})"
-                    );
+            for elevated in [false, true] {
+                let case = format!("collapsed={collapsed}, elevated={elevated}");
+                let ctx = accessible_context(true);
+                let mut app = test_app();
+                app.is_elevated = elevated;
+                app.state.sidebar_collapsed = collapsed;
+                widgets_on_screen(&ctx, &mut app, Vec2::new(900.0, 600.0));
+                let controls: Vec<Rect> = ctx.viewport(|viewport| {
+                    viewport
+                        .prev_pass
+                        .widgets
+                        .layers()
+                        .flat_map(|(_, widgets)| widgets)
+                        .filter(|w| w.sense.senses_click() && w.rect.right() <= sidebar_width)
+                        .map(|w| w.rect)
+                        .collect()
+                });
+                // Seven tabs, the toggle of the sidebar, the theme and the shortcuts. Without
+                // administrator rights also the button that asks for them.
+                let at_least = if elevated { 10 } else { 11 };
+                assert!(controls.len() >= at_least, "{case}: {controls:?}");
+                for (i, control) in controls.iter().enumerate() {
+                    for other in &controls[i + 1..] {
+                        assert!(
+                            !control.shrink(0.5).intersects(other.shrink(0.5)),
+                            "{control:?} overlaps {other:?} ({case})"
+                        );
+                    }
                 }
             }
         }
