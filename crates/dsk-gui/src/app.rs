@@ -714,35 +714,35 @@ impl DiskSaverApp {
                     ui.add_space(2.0);
                 }
 
-                // Bottom footer: Theme toggle, Shortcuts, and Elevation status
-                ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
+                // Bottom footer: Theme toggle, Shortcuts, and Elevation status. It is laid out
+                // bottom-up; a nested top-down layout would take the whole sidebar.
+                let footer_align = if collapsed { Align::Center } else { Align::Min };
+                ui.with_layout(egui::Layout::bottom_up(footer_align), |ui| {
                     ui.add_space(2.0);
                     // Utility row: Theme + Shortcuts
                     if collapsed {
-                        ui.vertical_centered(|ui| {
-                            let (t_icon, t_tip) = if tokens.is_dark {
-                                (Icon::Sun, "Switch to Light Mode (Ctrl+Shift+T)")
-                            } else {
-                                (Icon::Moon, "Switch to Dark Mode (Ctrl+Shift+T)")
-                            };
-                            if ui_kit::icon_button(ui, t_icon, 15.0, tokens.text_secondary, t_tip, &tokens)
-                                .clicked()
-                            {
-                                self.toggle_theme(ui.ctx());
-                            }
-                            if ui_kit::icon_button(
-                                ui,
-                                Icon::Keyboard,
-                                15.0,
-                                tokens.text_secondary,
-                                "Keyboard Shortcuts (?)",
-                                &tokens,
-                            )
+                        if ui_kit::icon_button(
+                            ui,
+                            Icon::Keyboard,
+                            15.0,
+                            tokens.text_secondary,
+                            "Keyboard Shortcuts (?)",
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            self.state.show_shortcuts_modal = true;
+                        }
+                        let (t_icon, t_tip) = if tokens.is_dark {
+                            (Icon::Sun, "Switch to Light Mode (Ctrl+Shift+T)")
+                        } else {
+                            (Icon::Moon, "Switch to Dark Mode (Ctrl+Shift+T)")
+                        };
+                        if ui_kit::icon_button(ui, t_icon, 15.0, tokens.text_secondary, t_tip, &tokens)
                             .clicked()
-                            {
-                                self.state.show_shortcuts_modal = true;
-                            }
-                        });
+                        {
+                            self.toggle_theme(ui.ctx());
+                        }
                     } else {
                         ui.horizontal(|ui| {
                             let (t_icon, t_label) = if tokens.is_dark {
@@ -778,34 +778,31 @@ impl DiskSaverApp {
 
                     // Elevation status card
                     if collapsed {
-                        ui.vertical_centered(|ui| {
-                            if self.is_elevated || self.state.helper_connected {
-                                ui_kit::icon_widget(ui, Icon::ShieldCheck, 16.0, tokens.success)
-                                    .on_hover_text(if self.is_elevated {
-                                        "Running as Administrator"
-                                    } else {
-                                        "Admin Helper Connected"
-                                    });
-                            } else if self.state.is_connecting_helper {
-                                ui.spinner();
-                            } else if ui_kit::icon_button(
-                                ui,
-                                Icon::Shield,
-                                16.0,
-                                tokens.warning,
-                                "Unlock Admin (UAC)",
-                                &tokens,
-                            )
-                            .clicked()
-                            {
-                                self.state
-                                    .spawn_job(&mut self.worker, WorkerJob::ConnectHelper);
-                            }
-                        });
+                        if self.is_elevated || self.state.helper_connected {
+                            ui_kit::icon_widget(ui, Icon::ShieldCheck, 16.0, tokens.success)
+                                .on_hover_text(if self.is_elevated {
+                                    "Running as Administrator"
+                                } else {
+                                    "Admin Helper Connected"
+                                });
+                        } else if self.state.is_connecting_helper {
+                            ui.spinner();
+                        } else if ui_kit::icon_button(
+                            ui,
+                            Icon::Shield,
+                            16.0,
+                            tokens.warning,
+                            "Unlock Admin (UAC)",
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            self.state
+                                .spawn_job(&mut self.worker, WorkerJob::ConnectHelper);
+                        }
                     } else {
                         ui_kit::inset_frame(&tokens).show(ui, |ui| {
-                            // The footer is laid out bottom-up, so the action comes before the label
-                            // above it. A nested top-down layout would take the whole sidebar.
+                            // Bottom-up: the action comes before the label above it.
                             ui.set_width(ui.available_width());
                             let connected = self.is_elevated || self.state.helper_connected;
                             if !connected {
@@ -865,11 +862,10 @@ impl DiskSaverApp {
             ActiveTab::History => "Audit History",
         };
 
-        let compact_pill = egui::Frame::new()
-            .fill(tokens.inset_bg)
-            .stroke(Stroke::new(1.0, tokens.border_subtle))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(8, 2));
+        let tab_title = RichText::new(tab_title)
+            .size(17.0)
+            .strong()
+            .color(tokens.text_primary);
 
         Panel::top("top_app_panel")
             .frame(
@@ -879,150 +875,142 @@ impl DiskSaverApp {
                     .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tab_title)
-                            .size(17.0)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
+                // The title and the running jobs always fit. The folder badge gets what is left.
+                ui_kit::row_from_right(ui, |ui| {
+                    // Rescan current target
+                    let can_rescan = !self.state.heavy_busy()
+                        && (self.state.selected_volume.is_some() || self.startup_path.is_some());
+                    if ui_kit::secondary_button(ui, "Rescan", can_rescan, &tokens)
+                        .on_hover_text("Rescan current target")
+                        .clicked()
+                    {
+                        let target_path = self
+                            .state
+                            .selected_volume
+                            .as_ref()
+                            .map(|v| PathBuf::from(&v.root))
+                            .or_else(|| self.startup_path.clone());
 
-                    ui.add_space(8.0);
-                    if let Some(ref rep) = self.state.scan_report {
-                        let full_root = rep
-                            .index
-                            .path(ROOT)
-                            .display()
-                            .to_string()
-                            .trim_start_matches(r"\\?\")
-                            .to_string();
-                        let shown_root = truncate_root_tail(&full_root, 24);
-                        let files = fmt_count(rep.index.file_count(ROOT) as u64);
-                        ui.scope(|ui| {
-                            ui_kit::pill_badge(
-                                ui,
-                                &format!("{shown_root} · {files} files"),
-                                tokens.info,
-                                &tokens,
-                            );
-                        })
-                        .response
-                        .on_hover_text(full_root);
-                    } else {
-                        ui_kit::dot_badge(ui, "No volume scanned", tokens.text_muted, &tokens);
+                        if let Some(path) = target_path {
+                            self.spawn_scan(path);
+                        }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        // Rescan current target
-                        let can_rescan = !self.state.heavy_busy()
-                            && (self.state.selected_volume.is_some()
-                                || self.startup_path.is_some());
-                        if ui_kit::secondary_button(ui, "Rescan", can_rescan, &tokens)
-                            .on_hover_text("Rescan current target")
-                            .clicked()
-                        {
-                            let target_path = self
-                                .state
-                                .selected_volume
-                                .as_ref()
-                                .map(|v| PathBuf::from(&v.root))
-                                .or_else(|| self.startup_path.clone());
+                    // Refresh drives & history
+                    let can_refresh =
+                        !self.state.is_refreshing_drives && !self.state.is_loading_history;
+                    if ui_kit::secondary_button(ui, "Refresh", can_refresh, &tokens)
+                        .on_hover_text("Refresh drives and audit history")
+                        .clicked()
+                    {
+                        self.spawn_refresh_drives_and_history();
+                    }
 
-                            if let Some(path) = target_path {
-                                self.spawn_scan(path);
-                            }
-                        }
+                    let title_width =
+                        ui_kit::text_width(ui, tab_title.clone(), egui::TextStyle::Body);
+                    self.render_running_jobs(ui, title_width);
 
-                        // Refresh drives & history
-                        let can_refresh =
-                            !self.state.is_refreshing_drives && !self.state.is_loading_history;
-                        if ui_kit::secondary_button(ui, "Refresh", can_refresh, &tokens)
-                            .on_hover_text("Refresh drives and audit history")
-                            .clicked()
-                        {
-                            self.spawn_refresh_drives_and_history();
-                        }
-
-                        // Videos lane activity indicator (visible from any tab!)
-                        if let Some(v_label) = self.state.videos.activity_label() {
-                            compact_pill.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new(v_label).size(12.0).color(tokens.purple),
-                                    );
-                                    if ui_kit::icon_button(
-                                        ui,
-                                        Icon::Close,
-                                        11.0,
-                                        tokens.text_secondary,
-                                        "Cancel video job",
-                                        &tokens,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.worker.cancel_lane(JobLane::Videos);
-                                    }
-                                });
-                            });
-                        }
-
-                        // Active Heavy-lane activity indicator
-                        if let Some(label) = self.state.heavy_activity_label() {
-                            let color = if self.state.is_cleaning || self.state.is_recycling {
-                                tokens.danger
-                            } else {
-                                tokens.info
-                            };
-                            compact_pill.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.spinner();
-                                    ui.label(RichText::new(label).size(12.0).strong().color(color));
-                                    if self.state.is_scanning
-                                        && let Some((phase, done, total)) = self.state.scan_progress
-                                    {
-                                        let ratio = if total > 0 {
-                                            (done as f32 / total as f32).clamp(0.0, 1.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        let (bar_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(88.0, 8.0),
-                                            Sense::hover(),
-                                        );
-                                        ui_kit::inline_ratio_bar(
-                                            ui.painter(),
-                                            bar_r,
-                                            ratio,
-                                            color,
-                                            &tokens,
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{phase:?}"))
-                                                .size(11.0)
-                                                .color(tokens.text_secondary),
-                                        );
-                                    }
-                                    if ui_kit::icon_button(
-                                        ui,
-                                        Icon::Close,
-                                        11.0,
-                                        tokens.text_secondary,
-                                        "Cancel active task",
-                                        &tokens,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.worker.cancel_active();
-                                    }
-                                });
-                            });
-                        }
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(tab_title);
+                        ui.add_space(8.0);
+                        self.render_folder_badge(ui);
                     });
                 });
             });
+    }
+
+    /// Shows the running jobs of both lanes from right to left, and leaves `reserved` points free.
+    /// They lose details when there is not enough room for everything.
+    fn render_running_jobs(&mut self, ui: &mut egui::Ui, reserved: f32) {
+        let tokens = self.theme;
+        let videos_job = self.state.videos.activity_label().map(|label| RunningJob {
+            label: RichText::new(label).size(12.0).color(tokens.purple),
+            color: tokens.purple,
+            progress: None,
+            cancel_tooltip: "Cancel video job",
+        });
+        let heavy_job = self.state.heavy_activity_label().map(|label| {
+            let color = if self.state.is_cleaning || self.state.is_recycling {
+                tokens.danger
+            } else {
+                tokens.info
+            };
+            let progress = self
+                .state
+                .scan_progress
+                .filter(|_| self.state.is_scanning)
+                .map(|(phase, done, total)| {
+                    let ratio = if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (ratio, format!("{phase:?}"))
+                });
+            RunningJob {
+                label: RichText::new(label).size(12.0).strong().color(color),
+                color,
+                progress,
+                cancel_tooltip: "Cancel active task",
+            }
+        });
+
+        let gap = ui.spacing().item_spacing.x;
+        let room = ui.available_width() - reserved - gap;
+        let width = |job: &Option<RunningJob>, detail| {
+            job.as_ref().map_or(0.0, |job| job.width(ui, detail) + gap)
+        };
+        let (heavy_detail, videos_detail) = [
+            (JobDetail::Progress, JobDetail::Progress),
+            (JobDetail::Label, JobDetail::Label),
+            (JobDetail::Label, JobDetail::Spinner),
+        ]
+        .into_iter()
+        .find(|(heavy, videos)| width(&heavy_job, *heavy) + width(&videos_job, *videos) <= room)
+        .unwrap_or((JobDetail::Spinner, JobDetail::Spinner));
+
+        // The Videos lane is visible from any tab.
+        if videos_job.is_some_and(|job| job.show(ui, videos_detail, &tokens)) {
+            self.worker.cancel_lane(JobLane::Videos);
+        }
+        if heavy_job.is_some_and(|job| job.show(ui, heavy_detail, &tokens)) {
+            self.worker.cancel_active();
+        }
+    }
+
+    /// Shows which folder was scanned, as far as there is room for it.
+    fn render_folder_badge(&self, ui: &mut egui::Ui) {
+        let tokens = self.theme;
+        let room = ui.available_width();
+        let Some(ref rep) = self.state.scan_report else {
+            const TEXT: &str = "No volume scanned";
+            // The dot takes less room than the margins of a pill badge.
+            if ui_kit::pill_badge_width(ui, TEXT) <= room {
+                ui_kit::dot_badge(ui, TEXT, tokens.text_muted, &tokens);
+            }
+            return;
+        };
+        let full_root = rep
+            .index
+            .path(ROOT)
+            .display()
+            .to_string()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let shown_root = truncate_root_tail(&full_root, 24);
+        let files = fmt_count(rep.index.file_count(ROOT) as u64);
+        let text = [
+            format!("{shown_root} · {files} files"),
+            shown_root,
+            truncate_root_tail(&full_root, 12),
+        ]
+        .into_iter()
+        .find(|text| ui_kit::pill_badge_width(ui, text) <= room);
+        if let Some(text) = text {
+            ui.scope(|ui| ui_kit::pill_badge(ui, &text, tokens.info, &tokens))
+                .response
+                .on_hover_text(full_root);
+        }
     }
 
     /// Renders compact bottom status bar showing scan telemetry and shortcut hints.
@@ -1757,6 +1745,93 @@ fn modal_header(ui: &mut egui::Ui, icon: Icon, title: &str, accent: Color32, tok
     ui.add_space(6.0);
 }
 
+/// A running job in the top bar, with a button to cancel it.
+struct RunningJob {
+    label: RichText,
+    color: Color32,
+    /// How much is done, from 0 to 1, and the current step.
+    progress: Option<(f32, String)>,
+    cancel_tooltip: &'static str,
+}
+
+/// How much of a [`RunningJob`] is shown.
+#[derive(Clone, Copy)]
+enum JobDetail {
+    /// Everything.
+    Progress,
+    /// Without the progress.
+    Label,
+    /// Only that something runs. The label is a tooltip.
+    Spinner,
+}
+
+impl RunningJob {
+    const GAP: f32 = 6.0;
+    const BAR: Vec2 = Vec2::new(88.0, 8.0);
+    const CANCEL_ICON: f32 = 11.0;
+
+    fn frame(tokens: &ThemeTokens) -> egui::Frame {
+        egui::Frame::new()
+            .fill(tokens.inset_bg)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(8, 2))
+    }
+
+    fn step_text(step: &str) -> RichText {
+        RichText::new(step).size(11.0)
+    }
+
+    /// Room it takes in the top bar.
+    fn width(&self, ui: &egui::Ui, detail: JobDetail) -> f32 {
+        const MARGINS: f32 = 18.0;
+        let text_width = |text| ui_kit::text_width(ui, text, egui::TextStyle::Body);
+        let mut width = MARGINS
+            + ui.spacing().interact_size.y
+            + Self::GAP
+            + ui_kit::icon_button_size(Self::CANCEL_ICON);
+        if !matches!(detail, JobDetail::Spinner) {
+            width += text_width(self.label.clone()) + Self::GAP;
+        }
+        if let (JobDetail::Progress, Some((_, step))) = (detail, &self.progress) {
+            width += Self::BAR.x + text_width(Self::step_text(step)) + 2.0 * Self::GAP;
+        }
+        width
+    }
+
+    /// Returns `true` when the cancel button was clicked.
+    fn show(self, ui: &mut egui::Ui, detail: JobDetail, tokens: &ThemeTokens) -> bool {
+        Self::frame(tokens)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = Self::GAP;
+                    let spinner = ui.spinner();
+                    if matches!(detail, JobDetail::Spinner) {
+                        spinner.on_hover_text(self.label);
+                    } else {
+                        ui.label(self.label);
+                    }
+                    if let (JobDetail::Progress, Some((ratio, step))) = (detail, &self.progress) {
+                        let (bar, _) = ui.allocate_exact_size(Self::BAR, Sense::hover());
+                        ui_kit::inline_ratio_bar(ui.painter(), bar, *ratio, self.color, tokens);
+                        ui.label(Self::step_text(step).color(tokens.text_secondary));
+                    }
+                    ui_kit::icon_button(
+                        ui,
+                        Icon::Close,
+                        Self::CANCEL_ICON,
+                        tokens.text_secondary,
+                        self.cancel_tooltip,
+                        tokens,
+                    )
+                    .clicked()
+                })
+                .inner
+            })
+            .inner
+    }
+}
+
 /// What the user chose in a confirmation modal this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModalChoice {
@@ -2485,12 +2560,21 @@ mod tests {
         ctx
     }
 
-    /// Rectangles of all labels and buttons after the layout has settled, by their text.
-    fn labels_and_buttons(
+    /// Something that shows text or can be used.
+    struct ScreenWidget {
+        role: egui::accesskit::Role,
+        text: String,
+        rect: Rect,
+        /// The part of the width that the card or scroll area around it lets through.
+        visible_x: egui::Rangef,
+    }
+
+    /// Everything that shows text or can be used, after the layout has settled.
+    fn widgets_on_screen(
         ctx: &egui::Context,
         app: &mut DiskSaverApp,
         window: Vec2,
-    ) -> Vec<(String, Rect)> {
+    ) -> Vec<ScreenWidget> {
         use egui::accesskit::Role;
 
         let mut nodes = Vec::new();
@@ -2510,23 +2594,52 @@ mod tests {
                 .nodes;
             out.drop_without_applying_deltas();
         }
+        let visible_x: std::collections::HashMap<_, _> = ctx.viewport(|viewport| {
+            viewport
+                .prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, widgets)| widgets)
+                .map(|w| (w.id.accesskit_id(), w.interact_rect.x_range()))
+                .collect()
+        });
         nodes
             .iter()
-            .filter_map(|(_, n)| {
+            .filter_map(|(id, n)| {
                 let text = match n.role() {
                     Role::Label => n.value(),
-                    Role::Button => n.label(),
+                    Role::Button | Role::CheckBox | Role::RadioButton | Role::Link => n.label(),
+                    Role::TextInput | Role::ComboBox | Role::SpinButton => {
+                        n.value().or(n.label()).or(Some(""))
+                    }
                     _ => None,
                 }?;
                 let b = n.bounds()?;
-                Some((
-                    text.to_string(),
-                    Rect::from_min_max(
+                Some(ScreenWidget {
+                    role: n.role(),
+                    text: text.to_string(),
+                    rect: Rect::from_min_max(
                         Pos2::new(b.x0 as f32, b.y0 as f32),
                         Pos2::new(b.x1 as f32, b.y1 as f32),
                     ),
-                ))
+                    visible_x: visible_x[id],
+                })
             })
+            .collect()
+    }
+
+    /// Rectangles of all labels and buttons after the layout has settled, by their text.
+    fn labels_and_buttons(
+        ctx: &egui::Context,
+        app: &mut DiskSaverApp,
+        window: Vec2,
+    ) -> Vec<(String, Rect)> {
+        use egui::accesskit::Role;
+
+        widgets_on_screen(ctx, app, window)
+            .into_iter()
+            .filter(|w| matches!(w.role, Role::Label | Role::Button))
+            .map(|w| (w.text, w.rect))
             .collect()
     }
 
@@ -2796,6 +2909,452 @@ mod tests {
                 shown_action.contains(action),
                 "clicked {button:?}, asked for {shown_action}"
             );
+        }
+    }
+
+    /// Fills every tab except Optimize with long but realistic values.
+    fn fill_tabs(app: &mut DiskSaverApp) {
+        use crate::worker::ReclaimResult;
+        use dsk_core::hunt::{FindingKind, HuntFinding, HuntReport, Verdict};
+        use dsk_core::insights::{
+            AiModelCandidate, AiModelStoreKind, AiModelsReport, ColdAppCandidate, ColdDataReport,
+            ColdFileCandidate, DiscoveredGame, DupFileEntry, DupeReport, DupeStats, DuplicateGroup,
+            FullInsightsReport, GameStoreKind, GamingLibraryReport, OrphanAppCandidate,
+            OrphanScanReport, OrphanScope, ProjectArtifactCandidate, ProjectEcosystem,
+            ProjectScanReport,
+        };
+        use dsk_core::ledger::assemble::Assembled;
+        use dsk_core::ledger::{
+            ActionRef, Confidence, Lane, LaneTotal, Ledger, Opportunity, Reversibility,
+        };
+        use dsk_core::video::ffmpeg::{EncoderCaps, FfmpegTools};
+        use dsk_core::video::{EncoderKind, QualityMetric, VideoEngine};
+        use dsk_core::{GrowthDelta, GrowthReport};
+        const GIB: u64 = 1 << 30;
+        const ROOT_PATH: &str = r"C:\Users\Alexandra\Documents\Customer projects 2026";
+        const LONG_NAME: &str = "Windows 11 installation image number 2 (final).iso";
+
+        app.state.volumes = [
+            ("C", "NTFS", Some(false)),
+            ("D", "NTFS", Some(true)),
+            ("G", "FAT32", None),
+        ]
+        .map(|(letter, fs, seek_penalty)| VolumeInfo {
+            root: format!(r"{letter}:\"),
+            fs_name: fs.to_string(),
+            total_bytes: 1000 * GIB + GIB / 2,
+            free_bytes: 107 * GIB + GIB / 2,
+            seek_penalty,
+            ..Default::default()
+        })
+        .to_vec();
+
+        let mut index = IndexBuilder::new(5, ROOT_PATH, VolumeInfo::default());
+        let mut names = NameArena::new();
+        let mut entries = Vec::new();
+        for (i, name) in [
+            LONG_NAME,
+            "backup.crdownload",
+            "notes",
+            "archive.zip",
+            "photo.jpg",
+            "report.partialdownloadfile",
+        ]
+        .iter()
+        .enumerate()
+        {
+            entries.push(RawEntry {
+                key: 10 + i as u64,
+                parent_key: 5,
+                name: names.push_str(name),
+                flags: NodeFlags::empty(),
+                logical: 107 * GIB + GIB / 2 - i as u64 * GIB,
+                allocated: 107 * GIB + GIB / 2 - i as u64 * GIB,
+                mtime: 0,
+                atime: 0,
+                file_id: 10 + i as u64,
+                reparse_tag: 0,
+            });
+        }
+        index.push_batch(EntryBatch { names, entries });
+        app.state
+            .apply_worker_event(WorkerEvent::ScanFinished(Arc::new(ScanReport {
+                index: index.finish(),
+                method_used: ScanMethod::UsnIncremental,
+                elapsed: Duration::from_millis(1234),
+                skipped: 0,
+                check: None,
+                fallback_reason: None,
+            })));
+        app.state.raw_plan = Some(make_test_plan());
+        app.state.selected_rules.insert("os.temp".to_string());
+
+        let growth = |path: &str| GrowthDelta {
+            path: path.to_string(),
+            current_bytes: 212 * GIB,
+            previous_bytes: 101 * GIB,
+            delta_bytes: 111 * GIB as i64,
+            rate_bytes_per_day: 111 * GIB as i64,
+            runaway: true,
+        };
+        app.state.growth_report = Some(GrowthReport {
+            volume: r"C:\".to_string(),
+            window: "24h".to_string(),
+            has_baseline: true,
+            latest_at_unix: Some(1_700_086_400),
+            baseline_at_unix: Some(1_700_000_000),
+            volume_delta_bytes: 111 * GIB as i64,
+            runaways: vec![growth(ROOT_PATH)],
+            entries: vec![growth(ROOT_PATH)],
+        });
+
+        let lanes = [
+            Lane::Invisible,
+            Lane::Sizing,
+            Lane::Regenerable,
+            Lane::Leftover,
+            Lane::Decision,
+        ];
+        app.state.reclaim = Some(Arc::new(ReclaimResult {
+            assembled: Assembled {
+                ledger: Ledger {
+                    volume_root: r"C:\".to_string(),
+                    opportunities: lanes
+                        .map(|lane| Opportunity {
+                            id: format!("test:{lane:?}"),
+                            lane,
+                            title: "Rust (Cargo) build output: customer-reporting-service"
+                                .to_string(),
+                            detail: "Detail".to_string(),
+                            path: None,
+                            est_bytes: 107 * GIB + GIB / 2,
+                            raw_est_bytes: 107 * GIB + GIB / 2,
+                            confidence: Confidence::Measured,
+                            reversibility: Reversibility::Reversible,
+                            requires_admin: false,
+                            action: ActionRef::CleanRule {
+                                rule_id: "os.temp".to_string(),
+                                tier: RuleTier::Safe,
+                            },
+                            score: 1.0,
+                            calibration: None,
+                        })
+                        .to_vec(),
+                    lane_totals: lanes
+                        .map(|lane| LaneTotal {
+                            lane,
+                            bytes: 107 * GIB + GIB / 2,
+                            count: 107,
+                        })
+                        .to_vec(),
+                    headline_bytes: 107 * GIB + GIB / 2,
+                    ..Default::default()
+                },
+                plan: make_test_plan(),
+                insights: FullInsightsReport::default(),
+                sizing_facts: None,
+                sizing: Vec::new(),
+                vhdx: Vec::new(),
+                compression: Vec::new(),
+                dupes: None,
+                sweeps: Vec::new(),
+                downloads: Default::default(),
+                recordings: Default::default(),
+            },
+            hunt: HuntReport {
+                findings: vec![HuntFinding {
+                    kind: FindingKind::BigFile,
+                    verdict: Verdict::Leftover,
+                    title: LONG_NAME.to_string(),
+                    path: PathBuf::from(ROOT_PATH).join(LONG_NAME),
+                    bytes: 107 * GIB + GIB / 2,
+                    file_count: 1,
+                    days_since_touch: Some(400),
+                    confidence: 90,
+                    reason: "Installer".to_string(),
+                    action: ActionRef::RecyclePath {
+                        path: PathBuf::from(ROOT_PATH).join(LONG_NAME),
+                    },
+                    opportunity_id: None,
+                    swarm: None,
+                    members: Vec::new(),
+                    member_count: 0,
+                    score: 1.0,
+                }],
+                ..Default::default()
+            },
+            verdicts: Vec::new(),
+        }));
+
+        app.state.insights_report = Some(FullInsightsReport {
+            projects: ProjectScanReport {
+                artifacts: vec![ProjectArtifactCandidate {
+                    ecosystem: ProjectEcosystem::Rust,
+                    project_name: "customer-reporting-service".to_string(),
+                    project_root: PathBuf::from(ROOT_PATH),
+                    artifact_path: PathBuf::from(ROOT_PATH).join("target"),
+                    marker_evidence: "Cargo.toml".to_string(),
+                    allocated_bytes: 107 * GIB,
+                    reclaimable_bytes: 107 * GIB,
+                    hardlink_shared_bytes: GIB,
+                    file_count: 123_456,
+                    days_since_modified: 1234,
+                }],
+                ..Default::default()
+            },
+            ai_models: AiModelsReport {
+                models: vec![AiModelCandidate {
+                    kind: AiModelStoreKind::HuggingFace,
+                    model_name: "meta-llama/Llama-3.3-70B-Instruct-GGUF-Q4_K_M".to_string(),
+                    path: PathBuf::from(ROOT_PATH).join("models--meta-llama"),
+                    allocated_bytes: 107 * GIB,
+                    file_count: 1234,
+                    days_since_access: 1234,
+                }],
+                ..Default::default()
+            },
+            orphans: OrphanScanReport {
+                candidates: vec![OrphanAppCandidate {
+                    scope: OrphanScope::AppDataLocal,
+                    folder_name: "Contoso Photo Organizer Professional 2019".to_string(),
+                    path: PathBuf::from(ROOT_PATH),
+                    allocated_bytes: 107 * GIB,
+                    file_count: 1234,
+                    days_since_touch: 1234,
+                    confidence: 100,
+                    reason: "No matching installed program".to_string(),
+                }],
+                ..Default::default()
+            },
+            gaming: GamingLibraryReport {
+                games: vec![DiscoveredGame {
+                    store: GameStoreKind::Steam,
+                    app_id: Some("1091500".to_string()),
+                    title: "The Elder Scrolls V: Skyrim Special Edition".to_string(),
+                    install_path: PathBuf::from(r"D:\SteamLibrary\steamapps\common\Skyrim"),
+                    workshop_path: None,
+                    shadercache_path: Some(PathBuf::from(r"D:\SteamLibrary\steamapps\shadercache")),
+                    allocated_bytes: 107 * GIB,
+                    days_since_access: Some(1234),
+                }],
+                ..Default::default()
+            },
+            cold: ColdDataReport {
+                cold_files: vec![ColdFileCandidate {
+                    path: PathBuf::from(ROOT_PATH).join(LONG_NAME),
+                    allocated_bytes: 107 * GIB,
+                    days_cold: 1234,
+                    cold_score: 90,
+                    extension: Some("iso".to_string()),
+                }],
+                cold_apps: vec![ColdAppCandidate {
+                    app_name: "Contoso Photo Organizer Professional 2019 (64-bit)".to_string(),
+                    publisher: None,
+                    install_location: Some(PathBuf::from(r"C:\Program Files\Contoso")),
+                    allocated_bytes: 107 * GIB,
+                    days_since_last_run: Some(1234),
+                    observed_runs: 1,
+                    cold_score: 85,
+                    telemetry_note: "Tracked via UserAssist (123 run(s); ~1234d ago)".to_string(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        app.state.dupes_report = Some(DupeReport {
+            volume_root: r"C:\".to_string(),
+            min_bytes: 1024,
+            groups: vec![DuplicateGroup {
+                blake3_hex: "0123456789abcdef".repeat(4),
+                file_size: 107 * GIB,
+                files: [1, 2]
+                    .map(|i| DupFileEntry {
+                        node_id: i,
+                        path: PathBuf::from(ROOT_PATH).join(format!("{i} {LONG_NAME}")),
+                        file_id: u64::from(i),
+                        logical_bytes: 107 * GIB,
+                        allocated_bytes: 107 * GIB,
+                        mtime_min: 1,
+                        atime_min: 1,
+                        hardlinked: false,
+                    })
+                    .to_vec(),
+                reclaimable_bytes: 107 * GIB,
+            }],
+            total_wasted_bytes: 107 * GIB,
+            stats: DupeStats::default(),
+        });
+
+        app.state.videos.engine_probe_attempted = true;
+        app.state
+            .apply_worker_event(WorkerEvent::VideoEngineProbed(Some(Arc::new(
+                VideoEngine {
+                    tools: FfmpegTools {
+                        ffmpeg: "ffmpeg.exe".into(),
+                        ffprobe: "ffprobe.exe".into(),
+                    },
+                    encoders: vec![EncoderCaps {
+                        kind: EncoderKind::Av1Nvenc,
+                        ten_bit: true,
+                    }],
+                    metric: QualityMetric::Vmaf,
+                    version: Some("ffmpeg version 8.1-full_build-www.gyan.dev".into()),
+                },
+            ))));
+
+        app.state.history_runs = [
+            "000001a27bd62ced-00003b94-00000001",
+            "000001a2a290ade0-00003b94-00000002",
+            "dupes-1798023930307-15252-0123456789ab",
+            "recycle-1798023917123-15252-0",
+        ]
+        .map(|id| JournalRunRecord {
+            run_id: id.to_string(),
+            started_at_unix: 1_798_023_930,
+            finished_at_unix: 1_798_023_990,
+            dry_run: true,
+            volume: r"C:\".to_string(),
+            est_bytes: 107 * GIB + GIB / 2,
+            freed_measured: (107 * GIB + GIB / 2) as i64,
+            items_ok: 1_234_567,
+            items_skipped: 0,
+            items_failed: 0,
+        })
+        .to_vec();
+        app.state.selected_history_run_id = Some(app.state.history_runs[0].run_id.clone());
+        app.state.history_entries = ["browser.chrome.cache", "gaming.steam.workshop_orphans"]
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| JournalEntryRecord {
+                id: i as i64,
+                run_id: app.state.history_runs[0].run_id.clone(),
+                path: format!(r"{ROOT_PATH}\{i} {LONG_NAME}"),
+                rule_id: rule.to_string(),
+                disposition: "deleted".to_string(),
+                size_bytes: 107 * GIB + GIB / 2,
+                file_id: 30,
+                status: "simulated".to_string(),
+                error_msg: None,
+            })
+            .collect();
+    }
+
+    /// Things the top bar shows while jobs run, from nothing to the widest combination.
+    fn set_running_jobs(app: &mut DiskSaverApp, jobs: usize) {
+        app.state.is_scanning = jobs == 1 || jobs == 3;
+        app.state.scan_progress =
+            app.state
+                .is_scanning
+                .then_some((dsk_core::Phase::Enumerating, 107, 1234));
+        app.state.is_recycling = jobs == 2;
+        app.state.is_loading_history = jobs == 2;
+        app.state.videos.probing = jobs >= 2;
+    }
+
+    #[test]
+    fn nothing_is_cut_off_or_covered_at_the_minimum_and_default_window_width() {
+        use crate::views::insights::InsightsSubtab;
+
+        let mut pages = vec![
+            (ActiveTab::Overview, InsightsSubtab::Projects),
+            (ActiveTab::Explore, InsightsSubtab::Projects),
+            (ActiveTab::Cleanup, InsightsSubtab::Projects),
+            (ActiveTab::Optimize, InsightsSubtab::Projects),
+            (ActiveTab::Videos, InsightsSubtab::Projects),
+            (ActiveTab::History, InsightsSubtab::Projects),
+        ];
+        pages.extend(
+            [
+                InsightsSubtab::Projects,
+                InsightsSubtab::AiModels,
+                InsightsSubtab::Duplicates,
+                InsightsSubtab::GamingOrphans,
+                InsightsSubtab::ColdData,
+            ]
+            .map(|subtab| (ActiveTab::Insights, subtab)),
+        );
+
+        let mut problems = Vec::new();
+        for (width, system_fonts, sidebar_collapsed) in [
+            (900.0, false, false),
+            (900.0, false, true),
+            (900.0, true, false),
+            (900.0, true, true),
+            (1280.0, true, false),
+        ] {
+            // High enough to show a whole page.
+            let window = Vec2::new(width, 2400.0);
+            let sidebar_width = if sidebar_collapsed { 60.0 } else { 212.0 };
+            let ctx = accessible_context(system_fonts);
+            let mut app = test_app();
+            fill_optimize_rows(&mut app, None);
+            fill_tabs(&mut app);
+            app.state.sidebar_collapsed = sidebar_collapsed;
+            for &(tab, subtab) in &pages {
+                app.state.active_tab = tab;
+                app.insights_state.subtab = subtab;
+                for jobs in 0..4 {
+                    set_running_jobs(&mut app, jobs);
+                    let widgets = widgets_on_screen(&ctx, &mut app, window);
+                    let case = format!(
+                        "{tab:?} {subtab:?}, width={width}, collapsed={sidebar_collapsed}, \
+                         system_fonts={system_fonts}, jobs={jobs}"
+                    );
+                    for (i, widget) in widgets.iter().enumerate() {
+                        let text = &widget.text;
+                        // Half a point is rounding.
+                        let rect = widget.rect.shrink(0.5);
+                        if rect.left() < sidebar_width {
+                            continue;
+                        }
+                        let visible = widget.visible_x;
+                        if rect.right() > visible.max.min(window.x) || rect.left() < visible.min {
+                            problems.push(format!(
+                                "{text:?} is cut off at {rect:?}, visible: {visible:?} ({case})"
+                            ));
+                        }
+                        for other in &widgets[i + 1..] {
+                            if rect.intersects(other.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{text:?} {rect:?} overlaps {:?} {:?} ({case})",
+                                    other.text, other.rect
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn sidebar_controls_never_cover_each_other() {
+        for (collapsed, sidebar_width) in [(false, 212.0), (true, 60.0)] {
+            let ctx = accessible_context(true);
+            let mut app = test_app();
+            app.state.sidebar_collapsed = collapsed;
+            widgets_on_screen(&ctx, &mut app, Vec2::new(900.0, 600.0));
+            let controls: Vec<Rect> = ctx.viewport(|viewport| {
+                viewport
+                    .prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, widgets)| widgets)
+                    .filter(|w| w.sense.senses_click() && w.rect.right() <= sidebar_width)
+                    .map(|w| w.rect)
+                    .collect()
+            });
+            // Seven tabs, the toggle of the sidebar, the theme, the shortcuts and the admin rights.
+            assert!(controls.len() >= 11, "collapsed={collapsed}: {controls:?}");
+            for (i, control) in controls.iter().enumerate() {
+                for other in &controls[i + 1..] {
+                    assert!(
+                        !control.shrink(0.5).intersects(other.shrink(0.5)),
+                        "{control:?} overlaps {other:?} (collapsed={collapsed})"
+                    );
+                }
+            }
         }
     }
 

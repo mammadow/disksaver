@@ -541,9 +541,11 @@ pub fn icon_widget(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> 
     resp
 }
 
+const INLINE_DIVIDER_SIZE: Vec2 = Vec2::new(7.0, 18.0);
+
 /// Fixed-height vertical hairline divider safe inside `horizontal_wrapped` toolbars.
 pub fn inline_divider(ui: &mut egui::Ui, tokens: &ThemeTokens) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 18.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(INLINE_DIVIDER_SIZE, Sense::hover());
     if ui.is_rect_visible(rect) {
         let x = rect.center().x;
         let top = rect.center().y - 7.0;
@@ -625,6 +627,11 @@ pub fn icon_text_button(
     resp
 }
 
+/// Width and height of an [`icon_button`] with an icon of this size.
+pub fn icon_button_size(icon_size: f32) -> f32 {
+    (icon_size + 10.0).max(24.0)
+}
+
 /// Compact clickable icon button with subtle hover pill background.
 pub fn icon_button(
     ui: &mut egui::Ui,
@@ -634,7 +641,7 @@ pub fn icon_button(
     tooltip: &str,
     tokens: &ThemeTokens,
 ) -> egui::Response {
-    let btn_size = (size + 10.0).max(24.0);
+    let btn_size = icon_button_size(size);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(btn_size), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -730,23 +737,87 @@ pub fn row_from_right<R>(
     )
 }
 
-/// Width of `text` on a single line.
-fn text_width(ui: &egui::Ui, text: RichText, style: egui::TextStyle) -> f32 {
+/// A heading with a subtitle on the left and controls at the right edge.
+///
+/// The controls are placed first, so a subtitle that does not fit next to them continues on another
+/// line instead of running under them.
+pub fn heading_row<R>(
+    ui: &mut egui::Ui,
+    add_heading: impl FnOnce(&mut egui::Ui),
+    add_controls: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    // The controls are centered on a title with one line below it.
+    let title = text_size(
+        ui,
+        RichText::new(" ").size(15.5).strong(),
+        egui::TextStyle::Body,
+    );
+    let subtitle = text_size(ui, RichText::new(" ").size(12.0), egui::TextStyle::Body);
+    let row = Vec2::new(
+        ui.available_width(),
+        title.y + ui.spacing().item_spacing.y + subtitle.y,
+    );
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(Align::Center), |ui| {
+        let result = add_controls(ui);
+        ui.with_layout(egui::Layout::left_to_right(Align::TOP), add_heading);
+        result
+    })
+    .inner
+}
+
+/// A name with `details` after it, on one line. A name that is too long ends in "…".
+///
+/// Returns `false` without showing the details when that would leave too little of the name. They
+/// then need a line of their own.
+#[must_use = "details that did not fit have to be shown elsewhere"]
+pub fn name_with_details(ui: &mut egui::Ui, name: RichText, details: RichText) -> bool {
+    const SHORTEST_NAME: f32 = 160.0;
+    let name_width = text_width(ui, name.clone(), egui::TextStyle::Body);
+    let details_width = text_width(ui, details.clone(), egui::TextStyle::Body);
+    let left_for_name = ui.available_width() - ui.spacing().item_spacing.x - details_width;
+    let details_fit = left_for_name >= name_width.min(SHORTEST_NAME);
+    ui.scope(|ui| {
+        if details_fit {
+            ui.set_max_width(left_for_name);
+        }
+        ui.add(egui::Label::new(name).truncate());
+    });
+    if details_fit {
+        ui.label(details);
+    }
+    details_fit
+}
+
+/// Size of `text` on a single line.
+fn text_size(ui: &egui::Ui, text: RichText, style: egui::TextStyle) -> Vec2 {
     egui::WidgetText::from(text)
         .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
         .size()
-        .x
+}
+
+/// Width of `text` on a single line.
+pub fn text_width(ui: &egui::Ui, text: RichText, style: egui::TextStyle) -> f32 {
+    text_size(ui, text, style).x
+}
+
+/// Whether the current line of a wrapping row already has something on it.
+fn line_has_widgets(ui: &egui::Ui) -> bool {
+    ui.available_size_before_wrap().x < ui.max_rect().width()
 }
 
 /// Moves on to the next line of a wrapping row when a widget of this width does not fit on the
 /// current one. Does nothing in other layouts.
 ///
 /// A wrapping row cannot see into a frame or a scope, so a widget inside one has to do this itself.
-fn start_next_line_unless_fits(ui: &mut egui::Ui, width: f32) {
+pub fn start_next_line_unless_fits(ui: &mut egui::Ui, width: f32) {
     let left = ui.available_size_before_wrap().x;
-    let line_has_widgets = left < ui.max_rect().width();
-    if ui.layout().main_wrap() && line_has_widgets && width > left {
+    if ui.layout().main_wrap() && line_has_widgets(ui) && width > left {
         ui.end_row();
+        // Without this, egui puts a line that starts below the row's area halfway to where it
+        // belongs.
+        ui.expand_to_include_y(ui.cursor().top());
+        // As high as the first line, so that a label is level with the buttons after it.
+        ui.set_row_height(ui.spacing().interact_size.y);
     }
 }
 
@@ -924,23 +995,66 @@ pub fn callout_banner(
 
 /// Compact pill badge with soft tinted fill and strong foreground label.
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
+    draw_pill_badge(ui, text, color, None, tokens);
+}
+
+/// A [`pill_badge`] of at most `max_width`. Text that does not fit ends in "…".
+pub fn pill_badge_within(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    max_width: f32,
+    tokens: &ThemeTokens,
+) {
+    draw_pill_badge(ui, text, color, Some(max_width), tokens);
+}
+
+fn draw_pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    max_width: Option<f32>,
+    tokens: &ThemeTokens,
+) {
     let fill = theme::tint_on(
         tokens.card_bg,
         color,
         if tokens.is_dark { 0.20 } else { 0.12 },
     );
     let stroke = theme::tint_on(tokens.border, color, 0.45);
-    let frame = egui::Frame::new()
+    start_next_line_unless_fits(ui, pill_badge_width(ui, text));
+    pill_badge_frame()
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke))
+        .show(ui, |ui| {
+            let label = egui::Label::new(pill_badge_text(text).color(color));
+            match max_width {
+                Some(width) => {
+                    ui.set_max_width(width - pill_badge_frame().total_margin().sum().x);
+                    ui.add(label.truncate());
+                }
+                None => {
+                    ui.add(label);
+                }
+            }
+        });
+}
+
+/// Width of a [`pill_badge`] with this text.
+pub fn pill_badge_width(ui: &egui::Ui, text: &str) -> f32 {
+    text_width(ui, pill_badge_text(text), egui::TextStyle::Body)
+        + pill_badge_frame().total_margin().sum().x
+}
+
+fn pill_badge_text(text: &str) -> RichText {
+    RichText::new(text).size(11.0).strong()
+}
+
+fn pill_badge_frame() -> egui::Frame {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2));
-    let text = RichText::new(text).size(11.0).strong().color(color);
-    let width = text_width(ui, text.clone(), egui::TextStyle::Body) + frame.total_margin().sum().x;
-    start_next_line_unless_fits(ui, width);
-    frame.show(ui, |ui| {
-        ui.label(text);
-    });
+        .inner_margin(Margin::symmetric(7, 2))
 }
 
 /// Compact badge with a solid colored dot and crisp label.
@@ -1105,6 +1219,71 @@ pub fn chip_toggle(
     accent_opt: Option<Color32>,
     tokens: &ThemeTokens,
 ) -> egui::Response {
+    chip(ui, true, selected, label, accent_opt, tokens)
+}
+
+/// Starts a group of widgets of this total width in a wrapping row: after a divider if it fits on
+/// the current line, otherwise on the next line.
+pub fn start_group(ui: &mut egui::Ui, group_width: f32, tokens: &ThemeTokens) {
+    let divider_width = INLINE_DIVIDER_SIZE.x + ui.spacing().item_spacing.x;
+    start_next_line_unless_fits(ui, divider_width + group_width);
+    if line_has_widgets(ui) {
+        inline_divider(ui, tokens);
+    }
+}
+
+/// One of several chips to choose from: the value it stands for, its label and its tooltip.
+pub type ChipOption<'a, T> = (T, &'a str, &'a str);
+
+/// A labelled group of chips in a wrapping row, one of which is selected.
+///
+/// The group stays together: it moves to the next line as a whole when it does not fit on the
+/// current one. A divider separates it from what is before it on the same line.
+pub fn chip_group<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    selected: &mut T,
+    options: &[ChipOption<'_, T>],
+    tokens: &ThemeTokens,
+) {
+    let label = RichText::new(label).size(12.0).color(tokens.text_secondary);
+    let gap = ui.spacing().item_spacing.x;
+    let chips_width: f32 = options
+        .iter()
+        .map(|(value, text, _)| gap + chip_width(ui, *value == *selected, text))
+        .sum();
+    let group_width = text_width(ui, label.clone(), egui::TextStyle::Body) + chips_width;
+    start_group(ui, group_width, tokens);
+    ui.label(label);
+    for (value, text, tooltip) in options {
+        if chip(ui, enabled, *value == *selected, text, None, tokens)
+            .on_hover_text(*tooltip)
+            .clicked()
+        {
+            *selected = *value;
+        }
+    }
+}
+
+fn chip_text(selected: bool, label: &str) -> RichText {
+    let text = RichText::new(label).size(11.5);
+    if selected { text.strong() } else { text }
+}
+
+fn chip_width(ui: &egui::Ui, selected: bool, label: &str) -> f32 {
+    text_width(ui, chip_text(selected, label), egui::TextStyle::Button)
+        + 2.0 * ui.spacing().button_padding.x
+}
+
+fn chip(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    selected: bool,
+    label: &str,
+    accent_opt: Option<Color32>,
+    tokens: &ThemeTokens,
+) -> egui::Response {
     let accent = accent_opt.unwrap_or(tokens.accent);
     let sel_fill = theme::tint_on(
         tokens.card_bg,
@@ -1132,15 +1311,12 @@ pub fn chip_toggle(
     } else {
         tokens.text_secondary
     };
-    let text = if selected {
-        RichText::new(label).size(11.5).strong().color(text_col)
-    } else {
-        RichText::new(label).size(11.5).color(text_col)
-    };
-    let chip_width =
-        text_width(ui, text.clone(), egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
-    start_next_line_unless_fits(ui, chip_width);
+    let text = chip_text(selected, label).color(text_col);
+    start_next_line_unless_fits(ui, chip_width(ui, selected, label));
     ui.scope(|ui| {
+        if !enabled {
+            ui.disable();
+        }
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.weak_bg_fill = fill;
         w.hovered.weak_bg_fill = hover_fill;
@@ -1589,6 +1765,45 @@ mod tests {
         let one_line = height(2);
         assert!(one_line < 40.0, "row height {one_line}");
         assert!(height(20) > 1.5 * one_line);
+    }
+
+    #[test]
+    fn a_label_is_level_with_its_chips_on_every_line() {
+        let ctx = egui::Context::default();
+        let tokens = ThemeTokens::dark();
+        ctx.enable_accesskit();
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_width(150.0);
+                ui.horizontal_wrapped(|ui| {
+                    for label in ["First:", "Second:"] {
+                        chip_group(ui, true, label, &mut 1, &[(1, "Chip", "Tooltip")], &tokens);
+                    }
+                });
+            });
+            let update = out.platform_output.accesskit_update.take();
+            nodes = update.expect("accessibility tree").nodes;
+            out.drop_without_applying_deltas();
+        }
+        // Middle of every label and chip, from top to bottom.
+        let middles = |role| {
+            let mut middles: Vec<f64> = nodes
+                .iter()
+                .filter(|(_, node)| node.role() == role)
+                .filter_map(|(_, node)| node.bounds())
+                .map(|bounds| (bounds.y0 + bounds.y1) / 2.0)
+                .collect();
+            middles.sort_by(f64::total_cmp);
+            middles
+        };
+        let labels = middles(egui::accesskit::Role::Label);
+        let chips = middles(egui::accesskit::Role::Button);
+        assert_eq!((labels.len(), chips.len()), (2, 2));
+        assert!(labels[1] > labels[0] + 10.0, "two lines: {labels:?}");
+        for (label, chip) in labels.iter().zip(&chips) {
+            assert!((label - chip).abs() <= 1.0, "{labels:?} {chips:?}");
+        }
     }
 
     #[test]

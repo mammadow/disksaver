@@ -8,6 +8,19 @@ All notable changes to DiskSaver are listed here. The format follows
 
 ### Fixed
 
+- Nothing is cut off or covered any more in a window of the smallest or the default width:
+  - Overview: the drive cards continue on the next line. They used to push the "Find Space" and
+    "Explore →" buttons out of the window. Long titles in "Find Space" wrap, so that the buttons
+    after them stay visible.
+  - Explore: "Extensions Breakdown" and "Biggest Removable" fit in their cards.
+  - Insights, Overview, and History: long descriptions no longer run under the buttons next to them.
+  - Videos: the "Originals" choices stay together on one line.
+  - History: the runs and the items of a run take two lines each when there is little room.
+  - The running jobs at the top of the window no longer cover the name of the scanned folder.
+  - Collapsed sidebar: the buttons for administrator rights, the theme, and the keyboard shortcuts
+    are at the bottom again and no longer cover each other.
+- History shows a different short ID for every run. Runs of the same weeks all had the same one. The
+  full ID is in the tooltip.
 - Badges on the Optimize tab no longer cover the buttons next to them in a small window. The buttons
   move to their own line when there is not enough room, for example "Enable" in the "Windows
   Reserved Storage" row.

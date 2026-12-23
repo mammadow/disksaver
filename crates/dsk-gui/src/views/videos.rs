@@ -421,55 +421,49 @@ fn render_controls(
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Codec:").size(12.0).color(tokens.text_secondary));
-            ui.add_enabled_ui(!busy, |ui| {
-                if ui_kit::chip_toggle(ui, st.codec == TargetCodec::Av1, "AV1", None, tokens)
-                    .on_hover_text("Smallest files. Plays in Windows, browsers, VLC, recent phones and TVs.")
-                    .clicked()
-                {
-                    st.codec = TargetCodec::Av1;
-                }
-                if ui_kit::chip_toggle(ui, st.codec == TargetCodec::Hevc, "HEVC", None, tokens)
-                    .on_hover_text("About 30% bigger than AV1; plays on more older TVs and phones.")
-                    .clicked()
-                {
-                    st.codec = TargetCodec::Hevc;
-                }
-            });
-
-            ui_kit::inline_divider(ui, tokens);
-            ui.label(RichText::new("Quality:").size(12.0).color(tokens.text_secondary));
-            ui.add_enabled_ui(!busy, |ui| {
-                for (q, lbl, tip) in [
+            ui_kit::chip_group(
+                ui,
+                !busy,
+                "Codec:",
+                &mut st.codec,
+                &[
+                    (
+                        TargetCodec::Av1,
+                        "AV1",
+                        "Smallest files. Plays in Windows, browsers, VLC, recent phones and TVs.",
+                    ),
+                    (
+                        TargetCodec::Hevc,
+                        "HEVC",
+                        "About 30% bigger than AV1; plays on more older TVs and phones.",
+                    ),
+                ],
+                tokens,
+            );
+            ui_kit::chip_group(
+                ui,
+                !busy,
+                "Quality:",
+                &mut st.quality,
+                &[
                     (Quality::High, "High", "For irreplaceable footage: VMAF ~98."),
                     (Quality::Balanced, "Balanced", "Looks the same for almost all footage: VMAF ~95-97."),
                     (Quality::Small, "Small", "Smallest; slight visible loss on grainy footage."),
-                ] {
-                    if ui_kit::chip_toggle(ui, st.quality == q, lbl, None, tokens)
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        st.quality = q;
-                    }
-                }
-            });
-
-            ui_kit::inline_divider(ui, tokens);
-            ui.label(RichText::new("Originals:").size(12.0).color(tokens.text_secondary));
-            ui.add_enabled_ui(!busy, |ui| {
-                for (pol, lbl, tip) in [
+                ],
+                tokens,
+            );
+            ui_kit::chip_group(
+                ui,
+                !busy,
+                "Originals:",
+                &mut st.originals,
+                &[
                     (OriginalPolicy::Recycle, "Recycle Bin", "Space returns when you empty the bin. Huge originals move to \"DiskSaver Originals\"."),
                     (OriginalPolicy::Hold, "Holding folder", "Moved to \"DiskSaver Originals\" on the same drive."),
                     (OriginalPolicy::KeepBoth, "Keep both", "New file is written beside the original."),
-                ] {
-                    if ui_kit::chip_toggle(ui, st.originals == pol, lbl, None, tokens)
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        st.originals = pol;
-                    }
-                }
-            });
+                ],
+                tokens,
+            );
         });
     });
 }

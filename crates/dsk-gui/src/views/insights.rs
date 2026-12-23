@@ -57,15 +57,19 @@ pub fn render(
     let can_run = has_scan && !state.heavy_busy();
 
     // Header Actions + Progress
-    ui.horizontal(|ui| {
-        ui_kit::section_header(
-            ui,
-            "Storage Insights",
-            Some("Discover build caches, AI weights, BLAKE3 duplicates, games, orphan folders, and cold data."),
-            tokens,
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+    ui_kit::heading_row(
+        ui,
+        |ui| {
+            ui_kit::section_header(
+                ui,
+                "Storage Insights",
+                Some(
+                    "Discover build caches, AI weights, BLAKE3 duplicates, games, orphan folders, and cold data.",
+                ),
+                tokens,
+            );
+        },
+        |ui| {
             if ui_kit::secondary_button(ui, "Find Duplicates", can_run, tokens).clicked()
                 && let Some(sr) = state.scan_report.clone()
             {
@@ -94,8 +98,8 @@ pub fn render(
                 };
                 state.spawn_job(worker, job);
             }
-        });
-    });
+        },
+    );
 
     if state.is_insights_running || state.is_dupes_running || state.is_recycling {
         ui.add_space(6.0);
@@ -425,6 +429,15 @@ fn render_projects_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let details = RichText::new(format!(
+                    "{} · marker: {} · untouched {}d",
+                    fmt_bytes(art.reclaimable_bytes),
+                    art.marker_evidence,
+                    art.days_since_modified
+                ))
+                .size(12.0)
+                .color(tokens.text_secondary);
+                let mut details_shown = false;
                 ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
@@ -448,21 +461,13 @@ fn render_projects_subtab(
                             tokens.success,
                             tokens,
                         );
-                        ui.add(
-                            egui::Label::new(RichText::new(&art.project_name).strong()).truncate(),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · marker: {} · untouched {}d",
-                                fmt_bytes(art.reclaimable_bytes),
-                                art.marker_evidence,
-                                art.days_since_modified
-                            ))
-                            .size(12.0)
-                            .color(tokens.text_secondary),
-                        );
+                        let name = RichText::new(&art.project_name).strong();
+                        details_shown = ui_kit::name_with_details(ui, name, details.clone());
                     });
                 });
+                if !details_shown {
+                    ui.label(details);
+                }
                 ui.label(
                     RichText::new(art.artifact_path.display().to_string())
                         .monospace()
@@ -527,6 +532,15 @@ fn render_ai_models_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let details = RichText::new(format!(
+                    "{} · {} file(s) · untouched {}d",
+                    fmt_bytes(m.allocated_bytes),
+                    m.file_count,
+                    m.days_since_access
+                ))
+                .size(12.0)
+                .color(tokens.text_secondary);
+                let mut details_shown = false;
                 ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
@@ -541,19 +555,13 @@ fn render_ai_models_subtab(
                     }
                     ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                         ui_kit::pill_badge(ui, m.kind.display_name(), tokens.purple, tokens);
-                        ui.add(egui::Label::new(RichText::new(&m.model_name).strong()).truncate());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} file(s) · untouched {}d",
-                                fmt_bytes(m.allocated_bytes),
-                                m.file_count,
-                                m.days_since_access
-                            ))
-                            .size(12.0)
-                            .color(tokens.text_secondary),
-                        );
+                        let name = RichText::new(&m.model_name).strong();
+                        details_shown = ui_kit::name_with_details(ui, name, details.clone());
                     });
                 });
+                if !details_shown {
+                    ui.label(details);
+                }
                 ui.label(
                     RichText::new(m.path.display().to_string())
                         .monospace()
@@ -801,6 +809,10 @@ fn render_gaming_and_orphans_subtab(
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let details = RichText::new(fmt_bytes(g.allocated_bytes))
+                        .monospace()
+                        .color(tokens.text_secondary);
+                    let mut details_shown = false;
                     ui_kit::row_from_right(ui, |ui| {
                         if let Some(ref sc) = g.shadercache_path
                             && ui_kit::danger_button(
@@ -823,14 +835,13 @@ fn render_gaming_and_orphans_subtab(
                         }
                         ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                             ui_kit::pill_badge(ui, g.store.display_name(), tokens.info, tokens);
-                            ui.add(egui::Label::new(RichText::new(&g.title).strong()).truncate());
-                            ui.label(
-                                RichText::new(fmt_bytes(g.allocated_bytes))
-                                    .monospace()
-                                    .color(tokens.text_secondary),
-                            );
+                            let name = RichText::new(&g.title).strong();
+                            details_shown = ui_kit::name_with_details(ui, name, details.clone());
                         });
                     });
+                    if !details_shown {
+                        ui.label(details);
+                    }
                     ui.label(
                         RichText::new(g.install_path.display().to_string())
                             .monospace()
@@ -865,6 +876,10 @@ fn render_gaming_and_orphans_subtab(
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let details = RichText::new(fmt_bytes(c.allocated_bytes))
+                    .monospace()
+                    .color(tokens.text_secondary);
+                let mut details_shown = false;
                 ui_kit::row_from_right(ui, |ui| {
                     if recycle_button(ui, actions_enabled, tokens) {
                         pending_recycle = Some(ConfirmAction::RecycleInsightPath {
@@ -884,14 +899,13 @@ fn render_gaming_and_orphans_subtab(
                             tokens.warning,
                             tokens,
                         );
-                        ui.add(egui::Label::new(RichText::new(&c.folder_name).strong()).truncate());
-                        ui.label(
-                            RichText::new(fmt_bytes(c.allocated_bytes))
-                                .monospace()
-                                .color(tokens.text_secondary),
-                        );
+                        let name = RichText::new(&c.folder_name).strong();
+                        details_shown = ui_kit::name_with_details(ui, name, details.clone());
                     });
                 });
+                if !details_shown {
+                    ui.label(details);
+                }
                 ui.label(
                     RichText::new(&c.reason)
                         .color(tokens.text_secondary)
@@ -1029,6 +1043,13 @@ fn render_cold_data_subtab(
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let note = if a.allocated_bytes > 0 {
+                    format!("{} · {}", fmt_bytes(a.allocated_bytes), a.telemetry_note)
+                } else {
+                    a.telemetry_note.clone()
+                };
+                let details = RichText::new(note).color(tokens.text_muted).size(11.5);
+                let mut details_shown = false;
                 ui_kit::row_from_right(ui, |ui| {
                     if let Some(ref loc) = a.install_location
                         && ui_kit::secondary_button(ui, "Reveal Install Dir", true, tokens)
@@ -1043,25 +1064,13 @@ fn render_cold_data_subtab(
                             tokens.purple,
                             tokens,
                         );
-                        ui.add(egui::Label::new(RichText::new(&a.app_name).strong()).truncate());
-                        if a.allocated_bytes > 0 {
-                            ui.label(
-                                RichText::new(fmt_bytes(a.allocated_bytes))
-                                    .monospace()
-                                    .color(tokens.text_secondary),
-                            );
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&a.telemetry_note)
-                                    .color(tokens.text_muted)
-                                    .size(11.5),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&a.telemetry_note);
+                        let name = RichText::new(&a.app_name).strong();
+                        details_shown = ui_kit::name_with_details(ui, name, details.clone());
                     });
                 });
+                if !details_shown {
+                    ui.label(details);
+                }
             });
         ui.add_space(3.0);
     }

@@ -15,6 +15,9 @@ use crate::ui_kit::{self, Icon};
 use crate::views::reclaim::ReclaimJump;
 use crate::worker::{WorkerHandle, WorkerJob};
 
+/// Width that the folder tables need to show all their columns.
+const WIDE_TABLE: f32 = 850.0;
+
 /// Renders the Overview tab contents. Returns an optional [`ReclaimJump`] when a user clicks an
 /// action or folder jump.
 pub fn render(
@@ -66,29 +69,20 @@ pub fn render(
                 });
             });
         } else {
-            ui.with_layout(
-                egui::Layout::left_to_right(Align::TOP).with_main_wrap(true),
-                |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
-                    for vol in &state.volumes {
-                        let is_selected = state
-                            .selected_volume
-                            .as_ref()
-                            .is_some_and(|v| v.root == vol.root);
-                        let (clicked, _, _) = render_drive_card(
-                            ui,
-                            vol,
-                            is_selected,
-                            state.scan_report.is_some(),
-                            can_scan,
-                            tokens,
-                        );
-                        if clicked {
-                            scan_request = Some(vol.clone());
-                        }
-                    }
-                },
+            let selected_root = state.selected_volume.as_ref().map(|v| v.root.as_str());
+            let cards = render_drive_cards(
+                ui,
+                &state.volumes,
+                selected_root,
+                state.scan_report.is_some(),
+                can_scan,
+                tokens,
             );
+            for (vol, (scan_clicked, _, _)) in state.volumes.iter().zip(cards) {
+                if scan_clicked {
+                    scan_request = Some(vol.clone());
+                }
+            }
         }
 
         if let Some(vol) = scan_request {
@@ -168,11 +162,14 @@ pub fn render(
                                     .size(12.0)
                                     .color(tokens.text_secondary),
                             );
-                            ui.label(
-                                RichText::new(&root_path_str)
-                                    .monospace()
-                                    .strong()
-                                    .color(tokens.text_primary),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&root_path_str)
+                                        .monospace()
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                )
+                                .truncate(),
                             );
                         });
                         if let Some(ref reason) = report.fallback_reason {
@@ -361,6 +358,9 @@ pub fn render(
                         .unwrap_or(1)
                         .max(1);
 
+                    // Shorter names and paths keep the buttons in view.
+                    let narrow = ui.available_width() < WIDE_TABLE;
+                    let (name_chars, path_chars) = if narrow { (20, 24) } else { (usize::MAX, 52) };
                     let mut navigate_to = None;
                     ScrollArea::horizontal()
                         .id_salt("top_folders_hscroll")
@@ -396,7 +396,7 @@ pub fn render(
                                     for nid in top_folder_ids {
                                         let name = report.index.name(nid);
                                         let path_str = report.index.path(nid).display().to_string();
-                                        let short_path = truncate_middle(&path_str, 52);
+                                        let short_path = truncate_middle(&path_str, path_chars);
                                         let eff = state.ledger.effective_bytes(&report.index, nid);
                                         let share = eff as f32 / max_eff as f32;
 
@@ -407,7 +407,11 @@ pub fn render(
                                                 14.0,
                                                 tokens.warning,
                                             );
-                                            ui.label(RichText::new(&*name).strong());
+                                            ui.label(
+                                                RichText::new(truncate_middle(&name, name_chars))
+                                                    .strong(),
+                                            )
+                                            .on_hover_text(&*name);
                                         });
                                         ui.label(
                                             RichText::new(short_path)
@@ -464,14 +468,17 @@ pub fn render(
 
         ui_kit::card_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui_kit::section_header(
-                    ui,
-                    "What Grew",
-                    Some("Compares cached folder rollups across scans (>= 5 GiB/day triggers a runaway alert)."),
-                    tokens,
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui_kit::heading_row(
+                ui,
+                |ui| {
+                    ui_kit::section_header(
+                        ui,
+                        "What Grew",
+                        Some("Compares cached folder rollups across scans (>= 5 GiB/day triggers a runaway alert)."),
+                        tokens,
+                    );
+                },
+                |ui| {
                     let refresh_clicked = ui_kit::secondary_button(
                         ui,
                         if state.is_loading_growth {
@@ -518,8 +525,8 @@ pub fn render(
                         };
                         state.spawn_job(worker, job);
                     }
-                });
-            });
+                },
+            );
             ui.add_space(8.0);
 
             let mut growth_nav_path: Option<String> = None;
@@ -574,12 +581,15 @@ pub fn render(
                                 .color(tokens.text_muted),
                         );
                     } else {
+                        // Shorter paths and one column less keep the buttons in view.
+                        let narrow = ui.available_width() < WIDE_TABLE;
+                        let path_chars = if narrow { 20 } else { 48 };
                         ScrollArea::horizontal()
                             .id_salt("what_grew_hscroll")
                             .show(ui, |ui| {
                                 egui::Grid::new("what_grew_grid")
                                     .striped(true)
-                                    .min_col_width(72.0)
+                                    .min_col_width(if narrow { 60.0 } else { 72.0 })
                                     .spacing([12.0, 6.0])
                                     .show(ui, |ui| {
                                         ui.strong(
@@ -602,11 +612,13 @@ pub fn render(
                                                 .size(12.0)
                                                 .color(tokens.text_secondary),
                                         );
-                                        ui.strong(
-                                            RichText::new("Previous")
-                                                .size(12.0)
-                                                .color(tokens.text_secondary),
-                                        );
+                                        if !narrow {
+                                            ui.strong(
+                                                RichText::new("Previous")
+                                                    .size(12.0)
+                                                    .color(tokens.text_secondary),
+                                            );
+                                        }
                                         ui.strong(
                                             RichText::new("Status")
                                                 .size(12.0)
@@ -616,7 +628,7 @@ pub fn render(
                                         ui.end_row();
 
                                         for entry in &rep.entries {
-                                            let short_path = truncate_middle(&entry.path, 48);
+                                            let short_path = truncate_middle(&entry.path, path_chars);
                                             ui.label(
                                                 RichText::new(short_path)
                                                     .size(12.0)
@@ -642,17 +654,22 @@ pub fn render(
                                                 .size(12.0)
                                                 .color(tokens.text_secondary),
                                             );
-                                            ui.label(
+                                            let previous = fmt_bytes(entry.previous_bytes);
+                                            let current = ui.label(
                                                 RichText::new(fmt_bytes(entry.current_bytes))
                                                     .monospace()
                                                     .size(12.0),
                                             );
-                                            ui.label(
-                                                RichText::new(fmt_bytes(entry.previous_bytes))
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(tokens.text_secondary),
-                                            );
+                                            if narrow {
+                                                current.on_hover_text(format!("Previous: {previous}"));
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(previous)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            }
                                             if entry.runaway {
                                                 ui_kit::pill_badge(
                                                     ui,
@@ -724,6 +741,38 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// Whether the scan button of a drive card was clicked, and where the card and the button are.
+type DriveCard = (bool, egui::Rect, egui::Rect);
+
+/// Cards of all drives, in as many lines as they need.
+fn render_drive_cards(
+    ui: &mut egui::Ui,
+    volumes: &[dsk_core::VolumeInfo],
+    selected_root: Option<&str>,
+    has_report: bool,
+    can_scan: bool,
+    tokens: &ThemeTokens,
+) -> Vec<DriveCard> {
+    // The first line must not start with all the height of the page, or the next one would begin
+    // below it.
+    let line = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        line,
+        egui::Layout::left_to_right(Align::TOP).with_main_wrap(true),
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+            volumes
+                .iter()
+                .map(|vol| {
+                    let is_selected = selected_root == Some(vol.root.as_str());
+                    render_drive_card(ui, vol, is_selected, has_report, can_scan, tokens)
+                })
+                .collect()
+        },
+    )
+    .inner
+}
+
 fn render_drive_card(
     ui: &mut egui::Ui,
     vol: &dsk_core::VolumeInfo,
@@ -731,7 +780,7 @@ fn render_drive_card(
     has_report: bool,
     can_scan: bool,
     tokens: &ThemeTokens,
-) -> (bool, egui::Rect, egui::Rect) {
+) -> DriveCard {
     let total = vol.total_bytes;
     let free = vol.free_bytes;
     let used = total.saturating_sub(free);
@@ -753,12 +802,16 @@ fn render_drive_card(
         ui_kit::card_frame(tokens)
     };
 
+    const CONTENT_WIDTH: f32 = 268.0;
+    // The row of cards wraps, but it cannot see how wide the card inside the frame will be.
+    ui_kit::start_next_line_unless_fits(ui, CONTENT_WIDTH + frame.total_margin().sum().x);
+
     let mut clicked = false;
     let mut btn_rect = egui::Rect::NOTHING;
     let card_resp = frame.show(ui, |ui| {
         // Explicit vertical container resets outer horizontal_wrapped layout inheritance.
         ui.vertical(|ui| {
-            ui.set_width(268.0);
+            ui.set_width(CONTENT_WIDTH);
             let display_root = vol.root.trim_start_matches(r"\\?\");
             let health_col = tokens.health_color(ratio);
 
@@ -838,52 +891,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mounted_drive_cards_align_at_top_and_scan_button_is_single_line() {
+    /// Draws cards of three drives on an empty page of this width.
+    fn draw_cards(page_width: f32) -> Vec<DriveCard> {
         let ctx = egui::Context::default();
         let tokens = ThemeTokens::dark();
-        let vols = [vol(r"C:\"), vol(r"D:\")];
-        let mut c1 = egui::Rect::NOTHING;
-        let mut c2 = egui::Rect::NOTHING;
-        let mut b1 = egui::Rect::NOTHING;
-        let mut b2 = egui::Rect::NOTHING;
-
-        let out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(1000.0, 700.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                ui.with_layout(
-                    egui::Layout::left_to_right(Align::TOP).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
-                        let r1 = render_drive_card(ui, &vols[0], true, false, true, &tokens);
-                        c1 = r1.1;
-                        b1 = r1.2;
-                        let r2 = render_drive_card(ui, &vols[1], false, false, true, &tokens);
-                        c2 = r2.1;
-                        b2 = r2.2;
-                    },
-                );
-            },
-        );
+        let vols = [vol(r"C:\"), vol(r"D:\"), vol(r"E:\")];
+        let mut cards = Vec::new();
+        let page = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(page_width, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(page, |ui| {
+            cards = render_drive_cards(ui, &vols, Some(r"C:\"), false, true, &tokens);
+        });
         out.drop_without_applying_deltas();
+        cards
+    }
 
+    #[test]
+    fn mounted_drive_cards_align_at_top_and_scan_button_is_single_line() {
+        let cards = draw_cards(1000.0);
+        for (_, card, button) in &cards {
+            assert!(
+                (card.min.y - cards[0].1.min.y).abs() <= 1.0,
+                "cards should share top baseline: {card:?}, {:?}",
+                cards[0].1
+            );
+            assert!(
+                button.width() >= 220.0 && button.height() <= 36.0,
+                "Scan Drive button should span full card width on one line: {button:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_cards_that_do_not_fit_go_right_below_the_others() {
+        let cards = draw_cards(656.0);
+        let [first, second, third] = [0, 1, 2].map(|i| cards[i].1);
+        assert!(second.left() > first.right() && second.right() <= 656.0);
+        assert_eq!(third.left(), first.left());
+        let gap = third.top() - first.bottom();
         assert!(
-            (c1.min.y - c2.min.y).abs() <= 1.0,
-            "cards should share top baseline: c1={c1:?}, c2={c2:?}"
-        );
-        assert!(
-            b1.width() >= 220.0 && b1.height() <= 36.0,
-            "Scan Drive button should span full card width on one line: b1={b1:?}"
-        );
-        assert!(
-            b2.width() >= 220.0 && b2.height() <= 36.0,
-            "Scan Drive button should span full card width on one line: b2={b2:?}"
+            (11.0..=13.0).contains(&gap),
+            "gap of {gap} points: {first:?}, {second:?}, {third:?}"
         );
     }
 }

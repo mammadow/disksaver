@@ -13,7 +13,7 @@ use dsk_core::clean::RuleTier;
 use dsk_core::hunt::FindingKind;
 use dsk_core::ledger::{ActionRef, Lane, Opportunity};
 use dsk_core::optimize::WofAlgorithm;
-use eframe::egui::{self, Align, Color32, RichText, Sense, Vec2};
+use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 
 use crate::app_state::{ActiveTab, AppState};
 use crate::theme::{ThemeTokens, fmt_bytes, verdict_color, verdict_legend};
@@ -116,24 +116,29 @@ pub fn render_overview_panel(
     let mut navigate: Option<ReclaimJump> = None;
 
     ui_kit::accent_card(ui, tokens, tokens.success, |ui| {
-        ui.horizontal(|ui| {
-            ui_kit::icon_widget(ui, Icon::Sparkles, 18.0, tokens.success);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Find Space")
-                        .size(16.0)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.label(
-                    RichText::new(
-                        "Ranks de-overlapped cleanup, compression, virtual disk, duplicate, and hunt opportunities.",
-                    )
-                    .size(12.0)
-                    .color(tokens.text_secondary),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui_kit::heading_row(
+            ui,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui_kit::icon_widget(ui, Icon::Sparkles, 18.0, tokens.success);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Find Space")
+                                .size(16.0)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Ranks de-overlapped cleanup, compression, virtual disk, duplicate, and hunt opportunities.",
+                            )
+                            .size(12.0)
+                            .color(tokens.text_secondary),
+                        );
+                    });
+                });
+            },
+            |ui| {
                 let can_run = state.scan_report.is_some() && !state.heavy_busy();
                 if ui_kit::primary_button(
                     ui,
@@ -166,8 +171,8 @@ pub fn render_overview_panel(
                             .color(tokens.info),
                     );
                 }
-            });
-        });
+            },
+        );
 
         let Some(result) = state.reclaim.clone() else {
             ui.add_space(6.0);
@@ -261,6 +266,10 @@ pub fn render_overview_panel(
         } else {
             ui_kit::inset_frame(tokens).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // A long title wraps, so that the buttons after it stay in view.
+                const OTHER_COLUMNS_WIDTH: f32 = 396.0;
+                const NARROWEST_TITLE: f32 = 160.0;
+                let title_width = (ui.available_width() - OTHER_COLUMNS_WIDTH).max(NARROWEST_TITLE);
                 egui::ScrollArea::horizontal()
                     .id_salt("reclaim_opps_hscroll")
                     .show(ui, |ui| {
@@ -304,8 +313,13 @@ pub fn render_overview_panel(
                                         lane_color(o.lane, tokens),
                                         tokens,
                                     );
-                                    ui.label(RichText::new(&o.title).color(tokens.text_primary))
-                                        .on_hover_text(&o.detail);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(title_width);
+                                        let title =
+                                            RichText::new(&o.title).color(tokens.text_primary);
+                                        ui.add(egui::Label::new(title).wrap())
+                                            .on_hover_text(&o.detail);
+                                    });
                                     ui.horizontal(|ui| {
                                         if let Some(jump) = jump_for_opportunity(state, o) {
                                             let lbl = action_jump_label(&jump);
@@ -366,13 +380,9 @@ pub fn render_explore_controls(
 ) -> bool {
     let available = state.reclaim.is_some();
     let mut changed = false;
-    // Room for the label and both chips; a narrow window shows them on the next line.
+    // Room for the label and both chips, which stay on the same line.
     const CONTROLS_WIDTH: f32 = 205.0;
-    if ui.available_size_before_wrap().x < CONTROLS_WIDTH {
-        ui.end_row();
-    } else {
-        ui_kit::inline_divider(ui, tokens);
-    }
+    ui_kit::start_group(ui, CONTROLS_WIDTH, tokens);
     ui.label(
         RichText::new("Color:")
             .size(11.5)
@@ -478,7 +488,13 @@ pub fn render_explore_findings(
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| f.path.display().to_string());
                             let resp = ui
-                                .link(RichText::new(name).size(12.0))
+                                .scope(|ui| {
+                                    // Leave room for the copy button.
+                                    ui.set_max_width(ui.available_width() - 32.0);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    ui.link(RichText::new(name).size(12.0))
+                                })
+                                .inner
                                 .on_hover_text(format!("{}\n{}", f.path.display(), f.reason));
                             if resp.clicked() {
                                 navigate = node_for(state, &f.path)
