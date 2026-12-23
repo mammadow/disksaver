@@ -199,7 +199,8 @@ impl DiskSaverApp {
         let job = WorkerJob::LoadHistory {
             journal_path: self.state.journal_path.clone(),
             limit: 100,
-            selected_run: None,
+            // This job replaces one that may still be loading these items.
+            selected_run: self.state.selected_history_run_id.clone(),
         };
         self.state.spawn_job(&mut self.worker, job);
     }
@@ -3328,6 +3329,61 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn history_does_not_claim_a_run_has_no_items_before_they_are_loaded() {
+        let ctx = accessible_context(true);
+        let mut app = test_app();
+        fill_tabs(&mut app);
+        app.state.active_tab = ActiveTab::History;
+        let run = app.state.selected_history_run_id.clone().expect("run");
+        // What the item list says about the selected run.
+        let item_list_text = |app: &mut DiskSaverApp| {
+            labels_and_buttons(&ctx, app, Vec2::new(1280.0, 820.0))
+                .into_iter()
+                .map(|(text, _)| text)
+                .find(|text| {
+                    ["Loading the items", "Showing", "Select a run"]
+                        .iter()
+                        .any(|start| text.starts_with(start))
+                })
+                .expect("text of the item list")
+        };
+
+        app.state.history_entries.clear();
+        app.state.is_loading_history = true;
+        assert_eq!(
+            item_list_text(&mut app),
+            "Loading the items of run 7bd62ced..."
+        );
+
+        app.state.apply_worker_event(WorkerEvent::RunEntriesLoaded {
+            run_id: run,
+            entries: Vec::new(),
+        });
+        let runs = app.state.history_runs.clone();
+        app.state
+            .apply_worker_event(WorkerEvent::HistoryLoaded(runs));
+        assert_eq!(item_list_text(&mut app), "Showing 0 items for run 7bd62ced");
+
+        app.state.apply_worker_event(WorkerEvent::JobError {
+            lane: JobLane::History,
+            message: "test history error".to_string(),
+        });
+        assert!(item_list_text(&mut app).starts_with("Select a run"));
+    }
+
+    #[test]
+    fn a_refresh_also_loads_the_items_of_the_selected_run() {
+        let mut app = test_app();
+        app.state.selected_history_run_id = Some("run-1".to_string());
+        app.spawn_refresh_drives_and_history();
+        let selected = app.worker.inert_jobs().iter().rev().find_map(|j| match j {
+            WorkerJob::LoadHistory { selected_run, .. } => Some(selected_run.clone()),
+            _ => None,
+        });
+        assert_eq!(selected, Some(Some("run-1".to_string())));
     }
 
     #[test]

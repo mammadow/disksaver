@@ -1265,6 +1265,10 @@ impl AppState {
                     }
                     JobLane::History => {
                         self.is_loading_history = false;
+                        // Without its items, the selected run would look like one that has none.
+                        if self.history_entries.is_empty() {
+                            self.selected_history_run_id = None;
+                        }
                     }
                     JobLane::Growth => {
                         self.is_loading_growth = false;

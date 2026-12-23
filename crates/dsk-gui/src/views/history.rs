@@ -420,14 +420,18 @@ pub fn render(
                     if let Some(ref run_id) = state.selected_history_run_id {
                         let filtered = view_state.filtered_indices(run_id, &state.history_entries);
 
+                        let run = short_id(run_id);
+                        let summary =
+                            if state.is_loading_history && state.history_entries.is_empty() {
+                                format!("Loading the items of run {run}...")
+                            } else {
+                                let count = fmt_count(filtered.len() as u64);
+                                format!("Showing {count} items for run {run}")
+                            };
                         ui.label(
-                            RichText::new(format!(
-                                "Showing {} items for run {}",
-                                fmt_count(filtered.len() as u64),
-                                short_id(run_id)
-                            ))
-                            .size(11.5)
-                            .color(tokens.text_secondary),
+                            RichText::new(summary)
+                                .size(11.5)
+                                .color(tokens.text_secondary),
                         );
                         ui.add_space(4.0);
 
